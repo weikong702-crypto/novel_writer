@@ -676,7 +676,7 @@ def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0
     """
 
     if not text or not previous_texts:
-        return text, 0.0
+        return text, 0.0, []
 
     prev_paras = []
 
@@ -688,11 +688,13 @@ def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0
                 prev_paras.append(para)
 
     if not prev_paras:
-        return text, 0.0
+        return text, 0.0, []
 
     kept = []
 
     dropped = 0
+
+    dropped_heads = []
 
     for para in re.split(r'\n+', text):
         p = para.strip()
@@ -714,6 +716,8 @@ def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0
 
         if is_dup:
             dropped += 1
+
+            dropped_heads.append(p[:24])
         else:
             kept.append(para)
 
@@ -725,9 +729,9 @@ def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0
 
     if len(result) < len(text) * keep_ratio:
         # 裁得太狠，说明整段都在复写旧内容，交给调用方重写而不是直接留残缺文本
-        return text, ratio
+        return text, ratio, dropped_heads
 
-    return result, ratio
+    return result, ratio, dropped_heads
 
 
 def _full_text_dedupe(text: str) -> str:
@@ -1170,6 +1174,10 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
     fail_rounds = 0
 
+    dup_retries = 0
+
+    avoid_note = ''
+
     while sum(len(s) for s in segments) < TARGET_MIN and segment_count < MAX_CALLS:
 
         current_len = sum(len(s) for s in segments)
@@ -1233,6 +1241,11 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
         if no_repeat_block:
             prompt += '\n\n' + no_repeat_block
 
+        if avoid_note:
+            # 上一轮续写因重复上一章被删除，明确告知模型禁止再写哪些内容
+            prompt += '\n\n' + avoid_note
+            avoid_note = ''
+
         if genre_rules:
 
             prompt += '\n\n' + genre_rules
@@ -1275,7 +1288,27 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
         if previous_texts:
 
-            next_seg, dup_ratio = _cross_chapter_dedupe(next_seg, previous_texts)
+            next_seg, dup_ratio, dup_heads = _cross_chapter_dedupe(next_seg, previous_texts)
+
+            # 少量重复会导致拼接后语义跳断：宁可用一条新指令重写，也不保留被裁后残缺的段落
+            if 0.2 <= dup_ratio < 0.5 and dup_retries < 2:
+
+                dup_retries += 1
+
+                avoid_note = (
+                    '【上一轮续写因与前面的章节重复已被删除，以下内容禁止再出现】\n'
+                    + '\n'.join(f'- {head}……' for head in dup_heads[:8])
+                    + '\n请继续推进章纲中的下一个情节点，必须写全新的动作、场景和对话。'
+                )
+
+                segment_count += 1
+
+                yield {'type': 'segment_end', 'index': segment_count, 'chars': 0, 'discarded': True}
+
+                logger.warning(
+                    f"  续写与前面章节重复 {dup_ratio:.0%}，已丢弃并要求重写新情节")
+
+                continue
 
         segment_count += 1
 
@@ -1320,7 +1353,7 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
     if previous_texts:
 
-        full_content, _ = _cross_chapter_dedupe(full_content, previous_texts, keep_ratio=0.7)
+        full_content, _, _ = _cross_chapter_dedupe(full_content, previous_texts, keep_ratio=0.7)
 
     style_warnings = _detect_ai_style(full_content)
 
