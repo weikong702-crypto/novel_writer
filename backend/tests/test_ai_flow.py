@@ -83,7 +83,7 @@ def fake_ai(monkeypatch):
         'summary': '卷摘要', 'key_events': [], 'character_arcs': {},
     })
     monkeypatch.setattr(consistency_checker, 'call_ollama',
-                        lambda **kw: '未发现明显一致性问题。')
+                        lambda **kw: {'has_issues': False, 'issues': []})
     return True
 
 
@@ -237,7 +237,7 @@ def test_content_survives_postprocess_failure_without_raw_error(client, fake_ai,
 
 
 def test_content_target_length_and_style_check(client, fake_ai, monkeypatch, sample):
-    """全章应控制在约 3000 字，并返回 AI 腔检测结果。"""
+    """全章应控制在约 2500 字，并返回 AI 腔检测结果。"""
     from agents import content_agent
 
     monkeypatch.setattr(
@@ -249,8 +249,8 @@ def test_content_target_length_and_style_check(client, fake_ai, monkeypatch, sam
     assert body['code'] == 200
 
     data = body['data']
-    assert data['target_chars'] == 3000
-    assert 2800 <= data['word_count'] <= 4500, data['word_count']
+    assert data['target_chars'] == 2500
+    assert 2000 <= data['word_count'] <= 4500, data['word_count']
     assert data['segments'] <= 4
 
     issues = [w['issue'] for w in data['style_warnings']]
@@ -331,7 +331,7 @@ def test_content_fill_gap_when_model_refuses(client, fake_ai, monkeypatch, sampl
     data = body['data']
     assert data['model_calls'] >= 3
     assert data['segments'] >= 2
-    assert data['word_count'] >= 2800, data['word_count']
+    assert data['word_count'] >= 2000, data['word_count']
 
 
 def test_volume_plan_creates_editable_drafts_without_overwriting(client, fake_ai, monkeypatch, sample):

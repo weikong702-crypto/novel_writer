@@ -43,9 +43,17 @@ SECTION_LABELS = {
     'compression.volume_summary': '卷摘要压缩',
     'compression.event_extract': '重大事件提取',
     'character.extract': '角色提取',
+    'consistency.check': '一致性检查',
+    'consistency.fix': '一致性定向修复',
 }
 
 FEEDBACK_LABELS = ['ooc', '节奏差', '伏笔遗忘', '套路化', '力量崩坏', '写得好', '逻辑矛盾']
+
+# 代码内默认提示词的版本号：改动默认模板后 +1，
+# 启动时会把「系统默认版本」的对应片段同步为最新，用户自建版本不受影响。
+DEFAULT_SECTIONS_VERSION = 2
+
+_DEFAULTS_MARKER_KEY = '__defaults_version__'
 
 _default_sections_cache = None
 
@@ -61,6 +69,7 @@ def _default_sections():
     )
     from services import summary_compression, character_tracker
     from agents import short_content_agent
+    from services import consistency_checker
 
     mapping = {
         'content.anti_ai_rules': content_agent.ANTI_AI_RULES,
@@ -90,6 +99,8 @@ def _default_sections():
         'compression.volume_summary': summary_compression.VOLUME_SUMMARY_PROMPT,
         'compression.event_extract': summary_compression.EVENT_EXTRACT_PROMPT,
         'character.extract': character_tracker.EXTRACT_PROMPT,
+        'consistency.check': consistency_checker.CONSISTENCY_PROMPT,
+        'consistency.fix': consistency_checker.FIX_PROMPT,
     }
     _default_sections_cache = mapping
     return mapping
@@ -154,7 +165,9 @@ def get_section(key):
 
 
 def get_default_sections():
-    return dict(_default_sections())
+    sections = dict(_default_sections())
+    sections[_DEFAULTS_MARKER_KEY] = DEFAULT_SECTIONS_VERSION
+    return sections
 
 
 def get_active_sections():
@@ -164,29 +177,45 @@ def get_active_sections():
         refresh_cache()
         cache = _cache()
     if cache and cache.get('sections'):
-        return dict(cache['sections'])
-    return get_default_sections()
+        return {k: v for k, v in cache['sections'].items() if not k.startswith('__')}
+    return {k: v for k, v in get_default_sections().items() if not k.startswith('__')}
 
 
 def init_default_skill():
-    """表为空时，用代码内全部默认提示词生成一个初始 active 版本"""
-    if SkillVersion.query.first() is not None:
+    """表为空时用代码内默认提示词生成初始 active 版本；
+
+    已有「系统默认版本」时，按 DEFAULT_SECTIONS_VERSION 把代码内的最新默认模板同步进去，
+    保证改了代码提示词后立刻生效；用户自建版本一律不动。
+    """
+    if SkillVersion.query.first() is None:
+        version = SkillVersion(
+            name='默认写作规则（初始版本）',
+            description='系统首次启动时根据代码内默认提示词自动生成，可复制为新版本后编辑。',
+            status='active',
+            is_default=True,
+            sections=json.dumps(get_default_sections(), ensure_ascii=False),
+            activated_at=datetime.utcnow(),
+        )
+        db.session.add(version)
+        db.session.commit()
         refresh_cache()
-        return None
-    defaults = get_default_sections()
-    version = SkillVersion(
-        name='默认写作规则（初始版本）',
-        description='系统首次启动时根据代码内默认提示词自动生成，可复制为新版本后编辑。',
-        status='active',
-        is_default=True,
-        sections=json.dumps(defaults, ensure_ascii=False),
-        activated_at=datetime.utcnow(),
-    )
-    db.session.add(version)
-    db.session.commit()
+        logger.info(f'已初始化默认 Skill 版本: id={version.id}, sections={len(get_default_sections())}')
+        return version
+
+    default_version = SkillVersion.query.filter_by(is_default=True)\
+        .order_by(SkillVersion.id.desc()).first()
+    if default_version:
+        current = _load_sections(default_version.sections)
+        if current.get(_DEFAULTS_MARKER_KEY) != DEFAULT_SECTIONS_VERSION:
+            merged = dict(current)
+            merged.update(get_default_sections())
+            default_version.sections = json.dumps(merged, ensure_ascii=False)
+            db.session.commit()
+            logger.info(
+                f'系统默认 Skill 版本已同步到代码最新模板: id={default_version.id}, '
+                f'version={DEFAULT_SECTIONS_VERSION}')
     refresh_cache()
-    logger.info(f'已初始化默认 Skill 版本: id={version.id}, sections={len(defaults)}')
-    return version
+    return None
 
 
 # ---------------- 反馈采集 ----------------

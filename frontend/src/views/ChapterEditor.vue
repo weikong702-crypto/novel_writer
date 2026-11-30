@@ -172,18 +172,70 @@
         </el-dialog>
 
         <!-- AI 建议 -->
-        <el-dialog v-model="suggestionsDialog" title="修改建议" width="720px">
-            <el-table :data="suggestions" max-height="420">
+        <el-dialog v-model="suggestionsDialog" title="修改建议" width="760px">
+            <el-alert type="info" :closable="false" show-icon
+                title="以下是 AI 给出的修改建议，可一键应用全部建议到正文中" />
+            <el-table :data="suggestions" max-height="420" style="margin-top: 12px">
                 <el-table-column prop="issue_type" label="类型" width="120" />
                 <el-table-column prop="location" label="位置" width="180" />
-                <el-table-column prop="suggestion" label="建议" />
+                <el-table-column prop="suggestion" label="建议" min-width="360" show-overflow-tooltip />
                 <template #empty><el-empty description="暂无建议" :image-size="60" /></template>
             </el-table>
+            <template #footer>
+                <el-button @click="suggestionsDialog = false">关闭</el-button>
+                <el-button v-if="suggestions.length" type="primary"
+                    :loading="applyingSuggestions" @click="handleApplySuggestions">
+                    一键应用全部建议（{{ suggestions.length }}条）
+                </el-button>
+            </template>
         </el-dialog>
 
         <!-- 一致性检查 -->
-        <el-dialog v-model="consistencyDialog" title="一致性检查结果" width="560px">
-            <div class="pre-wrap">{{ consistencyText || '无内容' }}</div>
+        <el-dialog v-model="consistencyDialog" title="一致性检查结果" width="640px">
+            <template v-if="consistencyError">
+                <el-alert type="error" :closable="false" show-icon
+                    :title="`检查失败：${consistencyError}`" />
+            </template>
+            <template v-else-if="consistencyIssues.length">
+                <el-alert type="warning" :closable="false" show-icon
+                    :title="`共发现 ${consistencyIssues.length} 个问题，可逐个或一键全部修复`" />
+                <el-table :data="consistencyIssues" class="consistency-table" style="margin-top: 12px">
+                    <el-table-column label="严重" width="70" align="center">
+                        <template #default="{ row }">
+                            <el-tag size="small" :type="severityTagType(row.severity)">
+                                {{ severityLabel(row.severity) }}
+                            </el-tag>
+                        </template>
+                    </el-table-column>
+                    <el-table-column prop="description" label="问题描述" min-width="240" show-overflow-tooltip />
+                    <el-table-column prop="suggested_fix" label="建议修复" min-width="200" show-overflow-tooltip />
+                    <el-table-column label="操作" width="140" fixed="right">
+                        <template #default="{ row }">
+                            <el-button size="small" type="primary" plain :loading="fixingIndex === row._idx"
+                                @click="handleFixConsistency(row, chapterId)">一键修复</el-button>
+                        </template>
+                    </el-table-column>
+                </el-table>
+            </template>
+            <template v-else>
+                <el-alert type="success" :closable="false" show-icon title="未发现明显问题" />
+            </template>
+            <template #footer>
+                <el-button @click="consistencyDialog = false">关闭</el-button>
+                <el-button v-if="consistencyIssues.length" type="primary"
+                    :loading="fixingAll" @click="handleFixAll">一键修复全部（{{ consistencyIssues.length }}个问题）</el-button>
+            </template>
+        </el-dialog>
+
+        <!-- 修复候选预览 -->
+        <el-dialog v-model="fixPreviewDialog" title="AI 修复候选稿" width="640px">
+            <el-alert type="info" :closable="false" show-icon
+                title="以下是 AI 建议的修复后完整正文，请确认是否采纳" />
+            <div class="fix-preview">{{ fixPreviewText }}</div>
+            <template #footer>
+                <el-button @click="fixPreviewDialog = false">取消</el-button>
+                <el-button type="primary" :loading="fixing" @click="confirmFix">确认替换</el-button>
+            </template>
         </el-dialog>
 
         <!-- AI 腔提示 -->
@@ -225,6 +277,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Clock, View } from '@element-plus/icons-vue'
 import { chapterApi } from '@/api/chapter'
+import { aiApi } from '@/api/ai'
 import { BusinessError } from '@/api/request'
 import { useUserSettings } from '@/stores/userSettings'
 import ModelSelector from '@/components/ModelSelector.vue'
@@ -258,7 +311,15 @@ const polishCandidate = ref('')
 const suggestionsDialog = ref(false)
 const suggestions = ref([])
 const consistencyDialog = ref(false)
-const consistencyText = ref('')
+const consistencyIssues = ref([])
+const consistencyError = ref('')
+const fixingIndex = ref(-1)
+const fixingAll = ref(false)
+const applyingSuggestions = ref(false)
+const fixPreviewDialog = ref(false)
+const fixPreviewText = ref('')
+const fixing = ref(false)
+let fixPreviewPending = ''
 const warningsDialog = ref(false)
 const styleWarnings = ref([])
 const generationResult = ref(null)
@@ -544,7 +605,23 @@ async function handleModify() {
             ElMessage.success('修改完成')
         }
     } catch (e) {
-        // 拦截器已提示
+        const errMsg = e?.message || String(e)
+        const isModelError = errMsg.includes('模型') || errMsg.includes('重试') || errMsg.includes('Connection') || errMsg.includes('refused')
+        if (isModelError && !useRemote) {
+            try {
+                ElMessage.info('正在检测模型服务状态...')
+                const ok = await aiApi.testModel(model)
+                if (ok) {
+                    ElMessage.error('模型可用但修改失败，请稍后重试或换一条修改要求')
+                }
+            } catch (_) {
+                ElMessageBox.confirm(
+                    'AI 模型服务不可用。请检查 Ollama 是否启动，或在设置中确认模型名称正确。',
+                    '模型服务检测失败',
+                    { confirmButtonText: '去设置', cancelButtonText: '取消', type: 'error' }
+                ).then(() => router.push('/settings')).catch(() => {})
+            }
+        }
     } finally {
         modifying.value = false
     }
@@ -596,14 +673,131 @@ async function handleConsistency() {
         return
     }
     checkingConsistency.value = true
+    consistencyError.value = ''
+    consistencyIssues.value = []
     try {
         const result = await chapterApi.checkConsistency(chapterId, model, useRemote)
-        consistencyText.value = result?.issues || ''
+        const rawIssues = result?.issues
+        const safeList = Array.isArray(rawIssues) ? rawIssues : []
+        const issues = safeList.map((it, idx) => ({ ...it, _idx: idx }))
+        consistencyIssues.value = issues
         consistencyDialog.value = true
+    } catch (e) {
+        consistencyError.value = e?.message || '未知错误'
+        consistencyDialog.value = true
+    } finally {
+        checkingConsistency.value = false
+    }
+}
+
+function severityTagType(severity) {
+    if (severity === 'critical') return 'danger'
+    if (severity === 'warning') return 'warning'
+    return 'info'
+}
+
+function severityLabel(severity) {
+    if (severity === 'critical') return '严重'
+    if (severity === 'warning') return '警告'
+    return '提示'
+}
+
+async function handleFixConsistency(issue) {
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    fixingIndex.value = issue._idx
+    try {
+        const result = await chapterApi.fixConsistency(
+            chapterId, model,
+            issue.description, issue.suggested_fix, useRemote
+        )
+        fixPreviewPending = result?.new_content || ''
+        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+            ElMessage.error('AI 未返回有效修复内容')
+            return
+        }
+        fixPreviewText.value = fixPreviewPending
+        fixPreviewDialog.value = true
     } catch (e) {
         // 拦截器已提示
     } finally {
-        checkingConsistency.value = false
+        fixingIndex.value = -1
+    }
+}
+
+async function handleFixAll() {
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    if (!consistencyIssues.value.length) return
+    fixingAll.value = true
+    try {
+        const issues = consistencyIssues.value.map(({ description, suggested_fix }) => ({ description, suggested_fix }))
+        const result = await chapterApi.fixAllConsistency(chapterId, model, issues, useRemote)
+        fixPreviewPending = result?.new_content || ''
+        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+            ElMessage.error('AI 未返回有效修复内容')
+            return
+        }
+        fixPreviewText.value = fixPreviewPending
+        fixPreviewDialog.value = true
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        fixingAll.value = false
+    }
+}
+
+async function handleApplySuggestions() {
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    if (!suggestions.value.length) return
+    applyingSuggestions.value = true
+    try {
+        const result = await chapterApi.applySuggestions(
+            chapterId, model,
+            suggestions.value.map(({ issue_type, location, suggestion }) => ({ issue_type, location, suggestion })),
+            useRemote
+        )
+        fixPreviewPending = result?.new_content || ''
+        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+            ElMessage.error('AI 未返回有效修改内容')
+            return
+        }
+        fixPreviewText.value = fixPreviewPending
+        suggestionsDialog.value = false
+        fixPreviewDialog.value = true
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        applyingSuggestions.value = false
+    }
+}
+
+async function confirmFix() {
+    if (!fixPreviewPending) return
+    fixing.value = true
+    try {
+        await chapterApi.update(chapterId, {
+            title: chapter.value.title,
+            content: fixPreviewPending
+        })
+        chapter.value.content = fixPreviewPending
+        fixPreviewDialog.value = false
+        consistencyDialog.value = false
+        ElMessage.success('修复已保存')
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        fixing.value = false
     }
 }
 

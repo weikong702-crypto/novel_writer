@@ -99,18 +99,43 @@ def create_volume(novel_id):
     if (novel.writing_mode or 'long') == 'short':
         return error('短篇作品仅保留一篇正文，不可新增卷')
     data = request.get_json(silent=True) or {}
-    # 自动计算卷序号
+    insert_at = data.get('insert_at')
     max_vol = db.session.query(func.max(Volume.volume_number))\
         .filter(Volume.novel_id == novel_id).scalar() or 0
+    if insert_at is not None:
+        try:
+            insert_at = int(insert_at)
+            if insert_at < 1:
+                return error('insert_at 必须为正整数')
+            if insert_at > max_vol + 1:
+                return error(f'不能在第 {insert_at} 卷后插入（全书只有 {max_vol} 卷）')
+        except (TypeError, ValueError):
+            return error('insert_at 格式不正确')
+        volumes_to_shift = Volume.query.filter(
+            Volume.novel_id == novel_id,
+            Volume.volume_number >= insert_at
+        ).order_by(Volume.volume_number.desc()).all()
+        for v in volumes_to_shift:
+            v.volume_number += 1
+        db.session.flush()
+        new_number = insert_at
+        shifted = len(volumes_to_shift)
+    else:
+        new_number = max_vol + 1
+        shifted = 0
     volume = Volume(
         novel_id=novel_id,
-        volume_number=max_vol + 1,
-        title=data.get('title') or f'第{max_vol+1}卷',
+        volume_number=new_number,
+        title=data.get('title') or f'第{new_number}卷',
         summary=data.get('summary', data.get('outline', '')) or ''
     )
     db.session.add(volume)
     db.session.commit()
-    return success({'id': volume.id, 'volume_number': volume.volume_number}, '创建成功')
+    extra = f'（后续 {shifted} 卷已自动后移）' if shifted else ''
+    return success(
+        {'id': volume.id, 'volume_number': volume.volume_number, 'shifted': shifted},
+        f'创建成功{extra}'
+    )
 
 def _readable(value):
     """把 AI 生成的嵌套结构压成一行可读文本，避免前端直接显示 JSON"""

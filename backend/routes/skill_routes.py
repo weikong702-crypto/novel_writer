@@ -25,8 +25,13 @@ def _load_sections(raw):
         return {}
 
 
+def _public_sections(sections):
+    """过滤内部标记字段（如 __defaults_version__），只返回可展示/编辑的提示词片段"""
+    return {k: v for k, v in (sections or {}).items() if not k.startswith('__')}
+
+
 def _version_brief(v):
-    sections = _load_sections(v.sections)
+    sections = _public_sections(_load_sections(v.sections))
     active = v.status == 'active'
     return {
         'id': v.id,
@@ -76,7 +81,7 @@ def get_skill(version_id):
     if not v:
         return error('Skill 版本不存在', NOT_FOUND), NOT_FOUND
     data = _version_brief(v)
-    data['sections'] = _load_sections(v.sections)
+    data['sections'] = _public_sections(_load_sections(v.sections))
     return success(data)
 
 
@@ -193,8 +198,8 @@ def diff_skill(version_id):
     if not other:
         return error('对比版本不存在', NOT_FOUND), NOT_FOUND
 
-    a = _load_sections(v.sections)
-    b = _load_sections(other.sections)
+    a = _public_sections(_load_sections(v.sections))
+    b = _public_sections(_load_sections(other.sections))
     diffs = []
     for key in sorted(set(a) | set(b)):
         left = (a.get(key) or '').splitlines()
@@ -226,7 +231,7 @@ def export_skill(version_id):
     if not v:
         return error('Skill 版本不存在', NOT_FOUND), NOT_FOUND
 
-    sections = _load_sections(v.sections)
+    sections = _public_sections(_load_sections(v.sections))
     lines = [f'# Skill 版本：{v.name}', '', v.description or '', '']
     for key in sorted(sections):
         lines.append(f'## {key}（{SECTION_LABELS.get(key, key)}）')

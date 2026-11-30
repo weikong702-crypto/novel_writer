@@ -1,14 +1,14 @@
 <template>
     <div class="character-page" v-loading="loading">
-        <NovelNav :novel-id="novelId" active="characters" />
+        <NovelNav :novel-id="novelId" active="characters" :writing-mode="novel?.writing_mode" />
         <div class="page-header">
             <el-button :icon="ArrowLeft" @click="goBack">返回小说</el-button>
-            <h1>角色管理</h1>
+            <h1>{{ isShort ? '角色设定' : '角色管理' }}</h1>
             <div class="header-actions">
                 <ModelSelector ref="modelSelectorRef" />
-                <el-button :loading="checking" @click="handleCheckConsistency">一致性检查</el-button>
-                <el-button :loading="loadingSnapshot" @click="openSnapshot">世界状态快照</el-button>
-                <el-button type="primary" :loading="extracting" @click="openExtract">从章节提取角色</el-button>
+                <el-button v-if="!isShort" :loading="checking" @click="handleCheckConsistency">一致性检查</el-button>
+                <el-button v-if="!isShort" :loading="loadingSnapshot" @click="openSnapshot">世界状态快照</el-button>
+                <el-button v-if="!isShort" type="primary" :loading="extracting" @click="openExtract">从章节提取角色</el-button>
                 <el-button :icon="Refresh" @click="loadAll">刷新</el-button>
             </div>
         </div>
@@ -75,8 +75,8 @@
             </div>
         </el-card>
 
-        <!-- 物品 / 器灵 -->
-        <el-card shadow="never" class="box-card item-card">
+        <!-- 物品 / 器灵（仅长篇） -->
+        <el-card v-if="!isShort" shadow="never" class="box-card item-card">
             <template #header>
                 <div class="card-header">
                     <span>物品 / 器灵（{{ items.length }}）</span>
@@ -339,12 +339,13 @@
 </template>
 
 <script setup>
-import { ref, onMounted, watch, onBeforeUnmount } from 'vue'
+import { ref, computed, onMounted, watch, onBeforeUnmount } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, Refresh, Plus } from '@element-plus/icons-vue'
 import { characterApi } from '@/api/character'
 import { chapterApi } from '@/api/chapter'
+import { novelApi } from '@/api/novel'
 import { useUserSettings } from '@/stores/userSettings'
 import ModelSelector from '@/components/ModelSelector.vue'
 import NovelNav from '@/components/NovelNav.vue'
@@ -354,6 +355,9 @@ const router = useRouter()
 const novelId = route.params.novelId
 const userSettings = useUserSettings()
 const modelSelectorRef = ref(null)
+
+const novel = ref(null)
+const isShort = computed(() => (novel.value?.writing_mode || 'long') === 'short')
 
 const loading = ref(false)
 const characters = ref([])
@@ -647,7 +651,16 @@ async function loadToc() {
 }
 
 async function loadAll() {
-    await Promise.all([loadCharacters(), loadToc(), loadItems(), loadOwnerOptions()])
+    try {
+        novel.value = await novelApi.get(novelId)
+    } catch (e) {
+        // 拦截器已提示
+    }
+    const tasks = [loadCharacters()]
+    if (!isShort.value) {
+        tasks.push(loadToc(), loadItems(), loadOwnerOptions())
+    }
+    await Promise.all(tasks)
 }
 
 function openEdit(row) {

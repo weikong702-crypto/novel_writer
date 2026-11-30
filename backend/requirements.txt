@@ -4,6 +4,7 @@ Flask-CORS            # 跨域，允许前端 5173 访问后端 5000
 Flask-SQLAlchemy      # ORM 与数据库会话
 Flask-Migrate         # Alembic 数据库迁移
 Flask-APScheduler     # 定时任务（每月自动备份）
+waitress              # 生产级 WSGI 服务器（跨平台，替代 Gunicorn）
 
 # ===== 数据库 =====
 PyMySQL               # MySQL 驱动

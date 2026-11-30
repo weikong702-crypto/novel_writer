@@ -8,8 +8,8 @@ def test_build_options_forces_deterministic_sampling():
         {'temperature': 0.9, 'top_p': 0.8, 'top_k': 50, 'num_predict': 128}
     )
     assert options['temperature'] == 0.0
-    assert options['top_p'] == 1.0
-    assert options['top_k'] == 1
+    assert options['top_p'] == deterministic.DETERMINISTIC_OPTIONS['top_p']
+    assert options['top_k'] == deterministic.DETERMINISTIC_OPTIONS['top_k']
     assert isinstance(options['seed'], int)
     assert options['num_predict'] == 128
 

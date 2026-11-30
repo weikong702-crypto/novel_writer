@@ -58,10 +58,10 @@
         </div>
 
         <!-- 新建小说弹窗 -->
-        <el-dialog v-model="showCreateDialog" title="新建小说" width="500px" :close-on-click-modal="false">
-            <el-form :model="createForm" label-width="80px">
-                <el-form-item label="标题" required>
-                    <el-input v-model="createForm.title" placeholder="请输入小说标题" />
+        <el-dialog v-model="showCreateDialog" title="新建小说" width="min(640px, 92vw)" :close-on-click-modal="false">
+            <el-form :model="createForm" label-width="96px" label-position="right">
+                <el-form-item label="小说标题" required>
+                    <el-input v-model="createForm.title" placeholder="请输入小说标题" maxlength="60" show-word-limit />
                 </el-form-item>
                 <el-form-item label="作品模式" required>
                     <el-radio-group v-model="createForm.writing_mode">
@@ -70,14 +70,19 @@
                     </el-radio-group>
                 </el-form-item>
                 <el-form-item v-if="createForm.writing_mode === 'short'" label="目标字数" required>
-                    <el-input-number v-model="createForm.target_words" :min="3000" :max="20000" :step="1000" />
-                    <span class="form-hint">3000–20000 字，正文会按约 3000 字均衡分段生成</span>
+                    <el-input-number v-model="createForm.target_words" :min="3000" :max="20000" :step="1000"
+                        style="width: 200px" />
+                    <span class="form-hint">建议 1.5 万字左右，系统按 3–4 段连贯生成完整短篇</span>
                 </el-form-item>
                 <el-form-item label="主题材">
                     <el-select v-model="createForm.genre" filterable allow-create default-first-option
-                        placeholder="选择或直接输入自定义题材，如：同人、克苏鲁" clearable style="width: 100%">
-                        <el-option v-for="g in genreLibrary" :key="g.key" :label="`${g.name} · ${g.description}`"
-                            :value="g.key" />
+                        placeholder="选择或输入，如：同人、克苏鲁" clearable style="width: 100%">
+                        <el-option v-for="g in genreLibrary" :key="g.key" :label="g.name" :value="g.key">
+                            <div class="genre-option">
+                                <span class="genre-name">{{ g.name }}</span>
+                                <span class="genre-desc">{{ g.description }}</span>
+                            </div>
+                        </el-option>
                     </el-select>
                 </el-form-item>
                 <el-form-item label="次题材">
@@ -88,16 +93,17 @@
                 </el-form-item>
                 <el-form-item label="自定义题材">
                     <el-select v-model="createForm.custom_tags" multiple filterable allow-create default-first-option
-                        placeholder="输入后回车添加，如：克苏鲁、规则怪谈" style="width: 100%" />
+                        placeholder="输入后回车添加，如：后悔文、规则怪谈" style="width: 100%" />
                 </el-form-item>
-                <el-form-item label="世界观设定">
+                <el-form-item label="创意简介">
                     <el-input v-model="createForm.setting" type="textarea" :rows="4"
-                        placeholder="可选：描述小说的世界观背景" />
+                        placeholder="简单描述故事核心创意、主角处境或世界观背景（选填）" maxlength="800"
+                        show-word-limit />
                 </el-form-item>
             </el-form>
             <template #footer>
                 <el-button @click="showCreateDialog = false">取消</el-button>
-                <el-button type="primary" :loading="creating" @click="handleCreate">创建</el-button>
+                <el-button type="primary" :loading="creating" @click="handleCreate">创建小说</el-button>
             </template>
         </el-dialog>
     </div>
@@ -364,6 +370,28 @@ onMounted(() => {
     margin-left: 12px;
     color: #909399;
     font-size: 12px;
+}
+
+.genre-option {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    overflow: hidden;
+}
+
+.genre-name {
+    flex: 0 0 auto;
+    font-weight: 500;
+}
+
+.genre-desc {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: 12px;
+    color: #909399;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .card-footer {

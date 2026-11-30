@@ -34,7 +34,7 @@
                         <el-button :icon="Download" @click="handleDownload">下载 TXT</el-button>
                         <el-button v-if="!isShort" :icon="Search" :disabled="!chapterCount" @click="searchVisible = true">搜索全书</el-button>
                         <el-button v-if="!isShort" :icon="FolderOpened" @click="goVolumes">管理目录</el-button>
-                        <el-button :icon="User" @click="router.push(`/novels/${novelId}/characters`)">角色</el-button>
+                        <el-button v-if="!isShort" :icon="User" @click="router.push(`/novels/${novelId}/characters`)">角色</el-button>
                         <el-button v-if="!isShort" :icon="Aim" @click="router.push(`/novels/${novelId}/foreshadows`)">伏笔</el-button>
                         <el-button v-if="!isShort" :icon="VideoPlay" @click="router.push(`/novels/${novelId}/pipeline`)">整卷生成</el-button>
                     </div>

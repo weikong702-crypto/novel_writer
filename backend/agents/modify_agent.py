@@ -1,7 +1,7 @@
 import re
 import time
 
-from services.ai_service import call_ollama
+from services.ai_service import call_ollama, AIServiceError
 from services.skill_service import get_section, record_feedback
 from services.story_context import build_story_context
 from models import Chapter, Volume, Novel, Foreshadowing
@@ -43,6 +43,25 @@ MODIFY_PROMPT = """
 4. 字数保持在原文的 ±20% 范围内。
 5. 只输出 JSON。
 """
+
+MODIFY_PLAIN_PROMPT = """你是一位小说修稿专家。请根据修改要求改写下面这一章正文。
+
+【上下文记忆（必须遵守，不得与之矛盾）】
+{context_memory}
+
+【原文】
+{original_content}
+
+【用户的修改要求】
+{instruction}
+
+【硬性要求】
+1. 直接输出改写后的完整正文，不要 JSON、不要解释、不要标题。
+2. 必须真正落实修改要求，不能原样返回原文。
+3. 不改动与修改要求无关的段落，字数保持在原文的 ±20% 范围内。
+4. 与上下文记忆中的设定保持一致，不得出现人名、时间线、人物状态的矛盾。
+"""
+
 
 def _split_sentences(paragraph: str, max_chars: int) -> list:
     """优先按句末标点切分超长自然段，避免把一句话从中间截断。"""
@@ -174,17 +193,62 @@ def modify_chapter(chapter_id: int, instruction: str, model: str, use_remote: bo
     )
 
     started_at = time.time()
-    result = call_ollama(
-        prompt=prompt,
-        schema=MODIFY_SCHEMA,
-        model=model,
-        temperature=0,
-        timeout=180,
-        use_remote=use_remote
-    )
+    new_content = ''
+    change_summary = ''
+    affected_elements = []
+    try:
+        result = call_ollama(
+            prompt=prompt,
+            schema=MODIFY_SCHEMA,
+            model=model,
+            temperature=0,
+            timeout=600,
+            use_remote=use_remote
+        )
+        if isinstance(result, dict):
+            new_content = (result.get('content') or '').strip()
+            change_summary = result.get('change_summary') or ''
+            affected_elements = result.get('affected_elements') or []
+    except Exception as e:
+        # 结构化输出失败很常见（小模型不擅长 JSON），退回纯文本改写而不是直接报「模型失败」
+        logger.warning(f'结构化改写失败，改用纯文本改写: {e}')
+
+    if not new_content:
+        plain_prompt = MODIFY_PLAIN_PROMPT.format(
+            context_memory=context_memory,
+            original_content=chapter.content,
+            instruction=instruction,
+        )
+        raw = call_ollama(
+            prompt=plain_prompt,
+            model=model,
+            temperature=0,
+            max_retries=2,
+            timeout=600,
+            use_remote=use_remote,
+            json_mode=False,
+        )
+        new_content = (raw if isinstance(raw, str) else str(raw)).strip()
+        change_summary = change_summary or '按修改要求重写了正文'
+        if new_content.startswith('{') and '"content"' in new_content:
+            # 模型仍返回了 JSON，尽力抽出 content 字段
+            try:
+                import json as _json
+                parsed = _json.loads(new_content)
+                if isinstance(parsed, dict):
+                    new_content = (parsed.get('content') or '').strip()
+                    change_summary = parsed.get('change_summary') or change_summary
+                    affected_elements = parsed.get('affected_elements') or affected_elements
+            except Exception:
+                pass
+
+    if not new_content:
+        raise AIServiceError('模型没有返回修改后的正文，请检查模型服务后重试；正文未被修改')
+    if len(new_content) < len(chapter.content) * 0.5:
+        raise ValueError('模型返回的修改稿明显偏短，已拒绝覆盖原文；请换用其他模型或缩小修改范围后重试')
 
     # 保存旧版本（可选：建历史表，这里简化处理，直接覆盖）
-    chapter.content = result["content"]
+    chapter.content = new_content
     db.session.commit()
     record_feedback(
         'rewrite',
@@ -192,8 +256,8 @@ def modify_chapter(chapter_id: int, instruction: str, model: str, use_remote: bo
         chapter_id=chapter.id,
         section_key='modify.content',
         input_text=instruction,
-        output_text=result.get("content", ""),
-        word_count=len(result.get("content", "") or ""),
+        output_text=new_content,
+        word_count=len(new_content),
         duration_ms=int((time.time() - started_at) * 1000),
     )
 
@@ -207,4 +271,9 @@ def modify_chapter(chapter_id: int, instruction: str, model: str, use_remote: bo
     db.session.commit()
     extract_foreshadowings(chapter_id, model, use_remote=use_remote)
 
-    return result
+    return {
+        'content': new_content,
+        'change_summary': change_summary,
+        'affected_elements': affected_elements,
+        'requires_confirmation': False,
+    }

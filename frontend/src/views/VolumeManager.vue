@@ -201,6 +201,16 @@
                 <el-form-item label="卷简介">
                     <el-input v-model="volumeForm.summary" type="textarea" :rows="3" placeholder="可选" />
                 </el-form-item>
+                <el-form-item label="插入位置">
+                    <el-select v-model="volumeForm.insert_at" placeholder="默认追加到末尾" clearable style="width: 100%">
+                        <el-option :value="null" label="追加到末尾" />
+                        <el-option v-for="vol in volumes" :key="vol.id"
+                            :label="`插入到第 ${vol.volume_number} 卷之前`" :value="vol.volume_number" />
+                    </el-select>
+                    <div v-if="volumeForm.insert_at" class="insert-tip">
+                        第 {{ volumeForm.insert_at }} 卷及之后的卷会自动后移一位，章节内容不受影响。
+                    </div>
+                </el-form-item>
             </el-form>
             <template #footer>
                 <el-button @click="createVolumeDialog = false">取消</el-button>
@@ -284,7 +294,7 @@ let chapterSearchTimer = 0
 
 const createVolumeDialog = ref(false)
 const creatingVolume = ref(false)
-const volumeForm = ref({ title: '', summary: '' })
+const volumeForm = ref({ title: '', summary: '', insert_at: null })
 
 const createChapterDialog = ref(false)
 const creatingChapter = ref(false)
@@ -419,7 +429,7 @@ onBeforeUnmount(() => {
 })
 
 function openCreateVolume() {
-    volumeForm.value = { title: '', summary: '' }
+    volumeForm.value = { title: '', summary: '', insert_at: null }
     createVolumeDialog.value = true
 }
 
@@ -430,11 +440,16 @@ async function handleCreateVolume() {
     }
     creatingVolume.value = true
     try {
-        await volumeApi.create(novelId, {
+        const result = await volumeApi.create(novelId, {
             title: volumeForm.value.title.trim(),
-            summary: volumeForm.value.summary.trim()
+            summary: volumeForm.value.summary.trim(),
+            insert_at: volumeForm.value.insert_at || null
         })
-        ElMessage.success('新增卷成功')
+        if (result?.shifted) {
+            ElMessage.warning(`新增卷成功，后续 ${result.shifted} 卷已自动后移`)
+        } else {
+            ElMessage.success('新增卷成功')
+        }
         createVolumeDialog.value = false
         await loadVolumes()
     } catch (e) {
@@ -994,6 +1009,13 @@ onMounted(async () => {
     line-height: 1.8;
     color: #606266;
     white-space: pre-wrap;
+}
+
+.insert-tip {
+    margin-top: 6px;
+    font-size: 12px;
+    line-height: 1.6;
+    color: #909399;
 }
 
 .summary-block {

@@ -1,8 +1,9 @@
 from flask import request
 from utils.response import success, error
-from services.pipeline_service import start_volume_pipeline, pause_task, resume_task
+from services.pipeline_service import start_volume_pipeline, pause_task, resume_task, cancel_task
 from models import GenerationTask, Novel
 from . import pipeline_bp
+from loguru import logger
 
 
 @pipeline_bp.route('/pipelines/start-volume', methods=['POST'])
@@ -29,6 +30,9 @@ def start_pipeline():
         return success({'task_id': task_id}, '流水线已启动')
     except ValueError as e:
         return error(str(e))
+    except Exception:
+        logger.exception('启动流水线失败')
+        return error('流水线启动失败，请稍后重试')
 
 
 @pipeline_bp.route('/pipelines/<int:task_id>/pause', methods=['POST'])
@@ -47,6 +51,16 @@ def resume_pipeline(task_id):
     try:
         resume_task(task_id)
         return success(None, '已恢复')
+    except ValueError as e:
+        return error(str(e))
+
+
+@pipeline_bp.route('/pipelines/<int:task_id>/cancel', methods=['POST'])
+def cancel_pipeline(task_id):
+    """取消流水线（不视为失败，已生成内容保留）"""
+    try:
+        cancel_task(task_id)
+        return success(None, '已请求取消，当前步骤完成后将停止')
     except ValueError as e:
         return error(str(e))
 

@@ -11,7 +11,7 @@
         <router-link v-if="writingMode !== 'short'" :to="`/novels/${novelId}/volumes`" class="item" :class="{ active: active === 'volumes' }">
             目录 / 卷章
         </router-link>
-        <router-link :to="`/novels/${novelId}/characters`" class="item" :class="{ active: active === 'characters' }">
+        <router-link v-if="writingMode !== 'short'" :to="`/novels/${novelId}/characters`" class="item" :class="{ active: active === 'characters' }">
             角色
         </router-link>
         <router-link v-if="writingMode !== 'short'" :to="`/novels/${novelId}/foreshadows`" class="item" :class="{ active: active === 'foreshadows' }">

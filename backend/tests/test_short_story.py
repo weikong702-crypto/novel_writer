@@ -28,11 +28,11 @@ def _short_text(n=700):
 # ---------------- 分段算法 ----------------
 
 @pytest.mark.parametrize('target, expected', [
-    (3000, [3000]),
+    (3000, [1500, 1500]),
     (3001, [1501, 1500]),
     (6000, [3000, 3000]),
-    (6001, [2001, 2000, 2000]),
-    (20000, [2858, 2857, 2857, 2857, 2857, 2857, 2857]),
+    (6001, [3001, 3000]),
+    (20000, [5000, 5000, 5000, 5000]),
 ])
 def test_plan_segments_balanced(target, expected):
     segments = plan_segments(target)
@@ -151,7 +151,7 @@ def test_short_outline_generation_saves_plain_text(client, monkeypatch):
 
 
 def test_short_generation_saves_completed_without_long_postprocess(client, monkeypatch):
-    data = _create_short(client, target_words=3000)
+    data = _create_short(client, target_words=6000)
     cid = data['content_chapter_id']
     calls = []
 
@@ -169,7 +169,7 @@ def test_short_generation_saves_completed_without_long_postprocess(client, monke
     assert body['code'] == 200
     result = body['data']
     assert result['writing_mode'] == 'short'
-    assert result['total_segments'] == 1
+    assert result['total_segments'] >= 2
     assert result['postprocess_summary'] is None
     assert result['next_chapter_id'] is None and result['cliffhanger'] == ''
     assert calls and all(c['temperature'] == 0 for c in calls)

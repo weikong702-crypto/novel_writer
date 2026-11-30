@@ -14,9 +14,10 @@ from utils.backup import create_backup
 from agents import generate_content, iter_generate_content
 from agents.short_content_agent import generate_short_content, iter_generate_short_content
 from models.novel import ChapterVersion, MajorEvent, ReadingProgress
-from services.consistency_checker import check_chapter_consistency
+from services.consistency_checker import check_chapter_consistency, apply_consistency_fix
 from services.skill_service import record_feedback, get_section
 from services.story_context import build_story_context
+from utils.locks import try_chapter_lock, release_chapter_lock
 
 # 获取指定小说章节信息
 def _chapter_full_dict(chapter, include_nav=True):
@@ -318,11 +319,16 @@ def trigger_backup():
 @chapter_bp.route('/<int:chapter_id>/generate-content', methods=['POST'])
 def generate_chapter_content(chapter_id):
     """为指定章节生成正文"""
+    acquired, _lock = try_chapter_lock(chapter_id, timeout=3)
+    if not acquired:
+        return error('该章节正在生成中，请稍后再试', code=409)
+
     data = request.get_json(silent=True) or {}
     model = data.get('model')
     use_remote = data.get('use_remote', False)
     style_rewrite = data.get('style_rewrite', True)
     if not model:
+        release_chapter_lock(chapter_id)
         return error('必须指定模型名称')
 
     chapter = Chapter.query.get(chapter_id)
@@ -345,18 +351,26 @@ def generate_chapter_content(chapter_id):
         db.session.rollback()
         logger.exception('生成正文失败')
         return error('正文保存失败，已生成的草稿会保留，请刷新后重试', 500)
+    finally:
+        release_chapter_lock(chapter_id)
 
 
 # 流式生成章节正文（SSE）：逐字推送，结束后照旧校验并入库
 @chapter_bp.route('/<int:chapter_id>/generate-content/stream', methods=['POST'])
 def generate_chapter_content_stream(chapter_id):
+    acquired, _lock = try_chapter_lock(chapter_id, timeout=3)
+    if not acquired:
+        return error('该章节正在生成中，请稍后再试', code=409)
+
     data = request.get_json(silent=True) or {}
     model = data.get('model')
     use_remote = data.get('use_remote', False)
     style_rewrite = data.get('style_rewrite', True)
     if not model:
+        release_chapter_lock(chapter_id)
         return error('必须指定模型名称')
     if use_remote:
+        release_chapter_lock(chapter_id)
         return error('远程 API 暂不支持流式输出，请使用普通生成接口')
 
     chapter = Chapter.query.get(chapter_id)
@@ -381,6 +395,8 @@ def generate_chapter_content_stream(chapter_id):
             db.session.rollback()
             logger.exception('流式生成正文失败')
             yield f"data: {json.dumps({'error': '生成过程中断，已生成的内容已保存为草稿，请刷新后重试'}, ensure_ascii=False)}\n\n"
+        finally:
+            release_chapter_lock(chapter_id)
 
     return make_stream_response(sse_events())
 
@@ -482,14 +498,89 @@ def ai_suggestions(chapter_id):
 
     try:
         result = call_ollama(prompt=prompt, schema=schema, model=model, temperature=0, use_remote=use_remote)
-        return success(result)
+        if not isinstance(result, list):
+            logger.warning(f"AI建议返回类型异常: {type(result).__name__}")
+            result = []
+        cleaned = []
+        for it in result:
+            if not isinstance(it, dict):
+                continue
+            cleaned.append({
+                "issue_type": str(it.get('issue_type', '') or '')[:50],
+                "location": str(it.get('location', '') or '')[:100],
+                "suggestion": str(it.get('suggestion', '') or '')[:500],
+            })
+        return success(cleaned)
     except AIServiceError as e:
         return error(f'AI分析失败: {str(e)}')
+
+
+@chapter_bp.route('/<int:chapter_id>/apply-suggestions', methods=['POST'])
+def apply_suggestions(chapter_id):
+    """根据 AI 修改建议批量重写全文"""
+    data = request.get_json(silent=True) or {}
+    model = data.get('model')
+    suggestions = data.get('suggestions') or []
+    use_remote = data.get('use_remote', False)
+    if not model:
+        return error('必须指定模型名称')
+    if not suggestions:
+        return error('没有可应用的建议')
+
+    chapter = Chapter.query.get(chapter_id)
+    if not chapter or not chapter.content:
+        return error('章节不存在或尚无正文')
+
+    suggestion_lines = []
+    for i, s in enumerate(suggestions[:10]):
+        if isinstance(s, dict):
+            stype = s.get('issue_type', '')
+            loc = s.get('location', '')
+            sug = s.get('suggestion', '')
+        else:
+            stype = loc = ''
+            sug = str(s)
+        suggestion_lines.append(f"【建议{i+1}】类型：{stype} 位置：{loc}\n修改要求：{sug}")
+
+    combined = "\n\n".join(suggestion_lines)
+    prompt = f"""请根据下面的修改建议，重写小说正文。
+
+【原文完整内容】
+{chapter.content}
+
+【修改建议】
+{combined}
+
+【要求】
+1. 必须应用以上所有修改建议，不要遗漏。
+2. 保持原文的核心情节、人物、世界观不变，只针对建议指出的问题进行优化。
+3. 修复后的文字必须自然融入上下文，语气、节奏与原文一致。
+4. 直接输出修改后的完整正文，不需要解释或前后缀。"""
+
+    try:
+        result = call_ollama(
+            prompt=prompt, model=model, temperature=0, max_retries=2,
+            timeout=400, use_remote=use_remote, json_mode=False,
+        )
+        new_content = result.strip() if isinstance(result, str) else str(result).strip()
+        if len(new_content) < 200 or len(new_content) > len(chapter.content) * 2:
+            return error('AI 返回内容异常，修改已拒绝')
+        return success({
+            "new_content": new_content,
+            "chapter_id": chapter_id,
+            "applied_count": len(suggestion_lines)
+        }, '建议修改已生成，请确认后保存')
+    except AIServiceError as e:
+        logger.error(f"应用修改建议失败: {e}")
+        return error(f"AI 修改失败: {str(e)}")
+    except Exception as e:
+        logger.error(f"应用修改建议异常: {e}")
+        return error(f"应用建议失败: {str(e)}")
 
 # AI检查指定章节一致性
 @chapter_bp.route('/<int:chapter_id>/check-consistency', methods=['POST'])
 def consistency_check(chapter_id):
-    """AI检查章节一致性"""
+    """AI检查章节一致性（返回结构化 JSON）"""
     data = request.get_json(silent=True) or {}
     model = data.get('model')
     use_remote = data.get('use_remote', False)
@@ -501,6 +592,72 @@ def consistency_check(chapter_id):
         return success(issues, '检查完成')
     except ValueError as e:
         return error(str(e))
+
+
+@chapter_bp.route('/<int:chapter_id>/fix-consistency', methods=['POST'])
+def consistency_fix(chapter_id):
+    """根据一致性检查结果中的某个问题，让 AI 定向修复。"""
+    data = request.get_json(silent=True) or {}
+    model = data.get('model')
+    issue_description = (data.get('issue_description') or '').strip()
+    suggested_fix = (data.get('suggested_fix') or '').strip()
+    if not model:
+        return error('必须指定模型名称')
+    if not issue_description:
+        return error('必须提供问题描述')
+
+    try:
+        result = apply_consistency_fix(
+            chapter_id, issue_description, suggested_fix or issue_description,
+            model, use_remote=data.get('use_remote', False)
+        )
+        return success(result, '定向修复已生成，请确认后保存')
+    except ValueError as e:
+        return error(str(e))
+
+
+@chapter_bp.route('/<int:chapter_id>/fix-all-consistency', methods=['POST'])
+def consistency_fix_all(chapter_id):
+    """批量修复：把所有 issue 拼成一个列表一次给 AI，让 AI 逐项修改。"""
+    data = request.get_json(silent=True) or {}
+    model = data.get('model')
+    issues = data.get('issues') or []
+    use_remote = data.get('use_remote', False)
+    if not model:
+        return error('必须指定模型名称')
+    if not issues:
+        return error('没有需要修复的问题')
+
+    chapter = Chapter.query.get(chapter_id)
+    if not chapter or not chapter.content:
+        return error('章节不存在或尚无正文')
+
+    combined = "\n\n".join(
+        f"【问题{i+1}】\n描述：{(it.get('description') or '').strip()}\n建议：{(it.get('suggested_fix') or '').strip()}"
+        for i, it in enumerate(issues[:8])
+    )
+
+    from services.skill_service import get_section
+    batch_prompt = get_section('consistency.fix').format(
+        full_content=chapter.content,
+        issue_description='以下多个问题需同时修复：\n' + combined,
+        suggested_fix='逐项按照建议修改，不要遗漏。',
+    )
+
+    try:
+        result = call_ollama(
+            prompt=batch_prompt, model=model, temperature=0, max_retries=2,
+            timeout=600, use_remote=use_remote, json_mode=False,
+        )
+        new_content = result.strip() if isinstance(result, str) else str(result).strip()
+        if len(new_content) < len(chapter.content) * 0.7:
+            return error('AI 只返回了局部片段，未覆盖完整正文，修复已拒绝，请重试')
+        if len(new_content) > len(chapter.content) * 2:
+            return error('AI 返回内容异常，修复已拒绝')
+        return success({"new_content": new_content, "chapter_id": chapter_id, "fixed_count": len(issues[:8])}, '批量修复已生成，请确认后保存')
+    except Exception as e:
+        logger.error(f"批量一致性修复失败: {e}")
+        return error(f"批量修复失败: {str(e)}")
 
 # 获取指定小说重大事件列表（分页）
 @chapter_bp.route('/novels/<int:novel_id>/major-events', methods=['GET'])

@@ -1,4 +1,4 @@
-import json
+﻿import json
 
 from config import db
 from models.novel import SkillVersion, SkillFeedbackLog
@@ -13,7 +13,7 @@ def _all_keys_equivalent():
     from agents import (content_agent, chapter_agent, outline_agent,
                         summary_agent, volume_agent, foreshadow_agent, modify_agent,
                         short_content_agent)
-    from services import skill_service, summary_compression, character_tracker
+    from services import skill_service, summary_compression, character_tracker, consistency_checker
     mapping = {
         'content.anti_ai_rules': content_agent.ANTI_AI_RULES,
         'content.first_segment': content_agent.FIRST_SEGMENT_PROMPT,
@@ -42,6 +42,8 @@ def _all_keys_equivalent():
         'compression.volume_summary': summary_compression.VOLUME_SUMMARY_PROMPT,
         'compression.event_extract': summary_compression.EVENT_EXTRACT_PROMPT,
         'character.extract': character_tracker.EXTRACT_PROMPT,
+        'consistency.check': consistency_checker.CONSISTENCY_PROMPT,
+        'consistency.fix': consistency_checker.FIX_PROMPT,
     }
     for key, const in mapping.items():
         assert skill_service.get_section(key) == const, key
@@ -54,10 +56,10 @@ def test_initial_version_and_equivalence(app, client):
     assert len(items) == 1
     assert items[0]['is_default'] is True
     assert items[0]['status'] == 'active'
-    assert items[0]['section_count'] == 27
+    assert items[0]['section_count'] == 29
 
     with app.app_context():
-        assert _all_keys_equivalent() == 27
+        assert _all_keys_equivalent() == 29
 
 
 def test_create_edit_activate_protection_and_diff(client):
@@ -108,7 +110,7 @@ def test_create_edit_activate_protection_and_diff(client):
     assert body['code'] == 200
     with client.application.app_context():
         from services import skill_service
-        assert _all_keys_equivalent() == 27
+        assert _all_keys_equivalent() == 29
 
 
 def test_export_import_roundtrip(client):

@@ -104,6 +104,14 @@ def volume_outline_text(result):
 
 
 def _new_volume(novel_id, volume_number, result):
+    """创建卷；该卷号已存在时复用并更新，避免重复生成时报唯一约束错误。"""
+    existing = Volume.query.filter_by(novel_id=novel_id, volume_number=volume_number).first()
+    if existing:
+        existing.title = (result.get('title') or '').strip() or existing.title or f'第{volume_number}卷'
+        existing.summary = volume_outline_text(result)
+        existing.planned_chapters = _planned_chapters(result)
+        existing.outline_data = json.dumps(result, ensure_ascii=False)
+        return existing
     volume = Volume(
         novel_id=novel_id,
         volume_number=volume_number,

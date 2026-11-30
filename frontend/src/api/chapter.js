@@ -175,10 +175,38 @@ export const chapterApi = {
         })
     },
 
+    /** AI 根据建议批量修改全文 */
+    async applySuggestions(chapterId, model, suggestions, useRemote = false) {
+        return request.post(`/chapters/${chapterId}/apply-suggestions`, {
+            model,
+            suggestions,
+            use_remote: useRemote
+        })
+    },
+
     /** AI 一致性检查 */
     async checkConsistency(chapterId, model, useRemote = false) {
         return request.post(`/chapters/${chapterId}/check-consistency`, {
             model,
+            use_remote: useRemote
+        })
+    },
+
+    /** AI 定向修复某个一致性问题 */
+    async fixConsistency(chapterId, model, issueDescription, suggestedFix, useRemote = false) {
+        return request.post(`/chapters/${chapterId}/fix-consistency`, {
+            model,
+            issue_description: issueDescription,
+            suggested_fix: suggestedFix,
+            use_remote: useRemote
+        })
+    },
+
+    /** AI 批量修复所有一致性问题 */
+    async fixAllConsistency(chapterId, model, issues, useRemote = false) {
+        return request.post(`/chapters/${chapterId}/fix-all-consistency`, {
+            model,
+            issues,
             use_remote: useRemote
         })
     },
