@@ -1,0 +1,21 @@
+# ===== Web 框架与扩展 =====
+Flask                 # Web 框架与路由
+Flask-CORS            # 跨域，允许前端 5173 访问后端 5000
+Flask-SQLAlchemy      # ORM 与数据库会话
+Flask-Migrate         # Alembic 数据库迁移
+Flask-APScheduler     # 定时任务（每月自动备份）
+
+# ===== 数据库 =====
+PyMySQL               # MySQL 驱动
+cryptography          # MySQL 8 默认认证方式所需
+
+# ===== 外部服务与配置 =====
+requests              # 调用 Ollama / 远程模型 HTTP 接口
+python-dotenv         # 读取 backend/.env
+
+# ===== 数据校验与日志 =====
+pydantic              # AI 结果结构化校验
+loguru                # 日志输出
+
+# ===== 测试 =====
+pytest                # 回归测试

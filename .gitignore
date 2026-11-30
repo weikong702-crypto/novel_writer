@@ -1,0 +1,41 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# 环境变量与密钥（务必不要上传）
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# 前端依赖与构建产物
+node_modules/
+dist/
+dist-ssr/
+*.local
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# 运行产物与缓存
+backend/ai_cache/
+backend/backups/
+logs/
+*.log
+
+# IDE 与系统文件
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# 内部规划、规范与代理文件
+.trae/
