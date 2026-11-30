@@ -827,7 +827,7 @@ async function handleFixConsistency(issue) {
     try {
         const result = await chapterApi.fixConsistency(
             chapterId, model,
-            issue.description, issue.suggested_fix, useRemote
+            issue.description, issue.suggested_fix, issue.original_text || '', useRemote
         )
         fixPreviewPending = result?.new_content || ''
         if (!fixPreviewPending || fixPreviewPending.length < 200) {

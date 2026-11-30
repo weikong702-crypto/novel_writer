@@ -23,6 +23,17 @@ export const novelApi = {
         return request.get('/novels/meta/genres')
     },
 
+    /** 榜单热门题材（后端缓存 6 小时，refresh 为 true 时强制刷新） */
+    async genreTrends(refresh = false) {
+        const params = refresh ? { refresh: 1 } : {}
+        return request.get('/novels/meta/genres/trends', { params })
+    },
+
+    /** 灵感卡片：按题材生成创意方向（同题材同 seed 结果一致） */
+    async inspirations(genre, seed = 0, count = 3) {
+        return request.get('/novels/meta/inspirations', { params: { genre, seed, count } })
+    },
+
     /** 更新小说 */
     async update(novelId, data) {
         return request.put(`/novels/${novelId}`, data)

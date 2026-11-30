@@ -193,11 +193,12 @@ export const chapterApi = {
     },
 
     /** AI 定向修复某个一致性问题 */
-    async fixConsistency(chapterId, model, issueDescription, suggestedFix, useRemote = false) {
+    async fixConsistency(chapterId, model, issueDescription, suggestedFix, originalText = '', useRemote = false) {
         return request.post(`/chapters/${chapterId}/fix-consistency`, {
             model,
             issue_description: issueDescription,
             suggested_fix: suggestedFix,
+            original_text: originalText,
             use_remote: useRemote
         })
     },

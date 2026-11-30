@@ -80,6 +80,7 @@ def call_ollama(
 
     full_prompt = _build_prompt(prompt, system_prompt, schema if json_mode else None)
     last_error = None
+    format_hint = ''
     for attempt in range(max_retries):
         try:
             logger.info(f"call_ollama #{attempt+1}/{max_retries} model={model}")
@@ -87,12 +88,12 @@ def call_ollama(
             # 所有入口统一强制 temperature=0、固定 seed 与采样参数。
             requested_options = dict(extra_options or {})
             requested_options['temperature'] = 0
-            options = build_options(model, full_prompt, requested_options)
-            # 重试只重复同一请求，不得改变 seed、num_predict 或采样参数。
+            options = build_options(model, full_prompt + format_hint, requested_options)
+            # 重试不改变 seed/num_predict 等采样参数；仅在格式失败时追加纠正提示。
 
             payload = {
                 "model": model,
-                "prompt": full_prompt,
+                "prompt": full_prompt + format_hint,
                 "stream": False,
                 "options": options,
                 **OLLAMA_REQUEST_FLAGS,
@@ -122,7 +123,17 @@ def call_ollama(
                 validated = validate_response(response_text, schema)
                 if validated is not None:
                     return validated
-                # 采样参数固定，重试只会得到同样的输出，直接报错
+                if attempt < max_retries - 1:
+                    format_hint = (
+                        '\n\n[格式纠正] 上一次输出不符合要求的 JSON Schema（字段缺失或类型/长度不符）。'
+                        '请严格按照上面的 Schema 重新输出，只输出一个完整合法的 JSON，不要任何解释文字。'
+                    )
+                    logger.warning(
+                        f'模型输出不符合 JSON Schema，追加纠正提示后重试 '
+                        f'#{attempt+1}/{max_retries}，输出片段: {response_text[:120]}'
+                    )
+                    time.sleep(0.5)
+                    continue
                 raise AIServiceError(
                     f'模型输出不符合要求的 JSON 结构（字段缺失或长度不足），'
                     f'输出片段: {response_text[:120]}'
@@ -131,6 +142,18 @@ def call_ollama(
             extracted = _extract_json(response_text)
             if extracted is not None:
                 return extracted
+
+            if attempt < max_retries - 1:
+                format_hint = (
+                    '\n\n[格式纠正] 上一次输出无法解析为 JSON。'
+                    '请只输出一个完整合法的 JSON，不要使用 Markdown 代码块，不要输出解释文字。'
+                )
+                logger.warning(
+                    f'模型输出无法解析为 JSON，追加纠正提示后重试 '
+                    f'#{attempt+1}/{max_retries}，输出片段: {response_text[:120]}'
+                )
+                time.sleep(0.5)
+                continue
 
             raise AIServiceError(
                 f'模型输出无法解析为 JSON，输出片段: {response_text[:120]}'
@@ -163,21 +186,150 @@ def _build_prompt(prompt: str,
 
 
 def validate_response(response_text: str, schema: Dict) -> Optional[Any]:
+    data = _loads_lenient(response_text)
+    if data is None:
+        data = _extract_json(response_text)
+    if data is None:
+        return None
+
+    if _validate_node(data, schema, "$"):
+        return data
+
+    # 本地小模型常见偏差：布尔值写成字符串、数字写成字符串、字符串超长等，
+    # 先按 schema 做一次温和归一化，再校验，避免整次调用因格式细节失败。
+    coerced = _coerce_for_schema(data, schema)
+    if coerced is not None and _validate_node(coerced, schema, "$"):
+        logger.info('模型 JSON 输出存在格式偏差，已自动归一化后采用')
+        return coerced
+
+    normalized = _auto_wrap(data, schema)
+    if normalized is not None and _validate_node(normalized, schema, "$"):
+        return normalized
+
+    coerced = _coerce_for_schema(normalized, schema) if normalized is not None else None
+    if coerced is not None and _validate_node(coerced, schema, "$"):
+        logger.info('模型 JSON 输出被包装并归一化后采用')
+        return coerced
+
+    return None
+
+
+def _sanitize_json_text(text: str) -> str:
+    """清理模型输出里常见的非标准 JSON 噪声（BOM、零宽字符、尾逗号）"""
+    text = (text or '').replace('\ufeff', '').replace('\u200b', '').strip()
+    return re.sub(r',\s*([}\]])', r'\1', text)
+
+
+def _loads_lenient(text: str) -> Optional[Any]:
+    """宽松解析：允许字符串中出现未转义换行等控制字符"""
+    cleaned = _sanitize_json_text(text)
+    if not cleaned:
+        return None
     try:
-        data = json.loads(response_text.strip())
+        return json.loads(cleaned, strict=False)
     except json.JSONDecodeError:
-        extracted = _extract_json(response_text)
-        if extracted is not None:
-            data = extracted
-        else:
-            return None
+        return None
 
-    if not _validate_node(data, schema, "$"):
-        data = _auto_wrap(data, schema)
-        if data is None or not _validate_node(data, schema, "$"):
-            return None
 
-    return data
+def _coerce_for_schema(value: Any, schema: Dict) -> Optional[Any]:
+    """按 schema 归一化常见格式偏差；无法安全修复时返回 None"""
+    if not isinstance(schema, dict):
+        return value
+
+    expected = schema.get('type')
+
+    if expected == 'object':
+        if not isinstance(value, dict):
+            return None
+        properties = schema.get('properties', {})
+        coerced = {}
+        for key, item in value.items():
+            field_schema = properties.get(key)
+            if field_schema:
+                fixed = _coerce_for_schema(item, field_schema)
+                if fixed is None:
+                    if key in schema.get('required', []):
+                        return None
+                    continue
+                coerced[key] = fixed
+            else:
+                coerced[key] = item
+        for key in schema.get('required', []):
+            if key not in coerced:
+                return None
+        return coerced
+
+    if expected == 'array':
+        if not isinstance(value, list):
+            return None
+        items_schema = schema.get('items')
+        if not items_schema:
+            return value
+        coerced_items = []
+        for item in value:
+            fixed = _coerce_for_schema(item, items_schema)
+            if fixed is None:
+                continue
+            coerced_items.append(fixed)
+        return coerced_items
+
+    if expected == 'boolean':
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            normalized = value.strip().lower()
+            if normalized in ('true', '1', 'yes', 'y', '是', '有'):
+                return True
+            if normalized in ('false', '0', 'no', 'n', '否', '无'):
+                return False
+        return None
+
+    if expected == 'integer':
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str):
+            try:
+                return int(float(value.strip()))
+            except ValueError:
+                return None
+        return None
+
+    if expected == 'number':
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str):
+            try:
+                return float(value.strip())
+            except ValueError:
+                return None
+        return None
+
+    if expected == 'string':
+        if isinstance(value, (dict, list)):
+            return None
+        if isinstance(value, bool):
+            value = 'true' if value else 'false'
+        text = str(value)
+        min_len = schema.get('minLength')
+        if min_len is not None and len(text) < min_len:
+            return None
+        max_len = schema.get('maxLength')
+        if max_len is not None:
+            text = text[:max_len]
+        enum = schema.get('enum')
+        if enum and text not in enum:
+            return None
+        return text
+
+    return value
 
 
 def _auto_wrap(data: Any, schema: Dict) -> Optional[Any]:
@@ -255,22 +407,21 @@ def _extract_json(text: str) -> Optional[Any]:
     if not text or not text.strip():
         return None
 
-    text = text.strip()
+    text = _sanitize_json_text(text)
 
-    # 1. 尝试直接 json.loads
-    try:
-        return json.loads(text)
-    except json.JSONDecodeError:
-        pass
+    # 1. 尝试直接解析（允许字符串内出现未转义换行等控制字符）
+    loaded = _loads_lenient(text)
+    if loaded is not None:
+        return loaded
 
     # 2. 剥离 ```json ... ``` 或 ``` ... ``` 代码块
     fence_match = re.search(r'```(?:json)?\s*([\s\S]*?)```', text, re.IGNORECASE)
     if fence_match:
         fence_content = fence_match.group(1).strip()
-        try:
-            return json.loads(fence_content)
-        except json.JSONDecodeError:
-            text = fence_content
+        loaded = _loads_lenient(fence_content)
+        if loaded is not None:
+            return loaded
+        text = fence_content
 
     # 3. 用括号配对提取第一个完整的 JSON 值（对象或数组）
     for start_char in ['{', '[']:
@@ -303,10 +454,10 @@ def _extract_json(text: str) -> Optional[Any]:
                 depth -= 1
                 if depth == 0:
                     candidate = text[start_idx:i+1]
-                    try:
-                        return json.loads(candidate)
-                    except json.JSONDecodeError:
-                        break
+                    loaded = _loads_lenient(candidate)
+                    if loaded is not None:
+                        return loaded
+                    break
 
     return None
 

@@ -9,6 +9,8 @@ from services.ai_service import AIServiceError
 from services.genre_service import (
     list_genres, novel_genre_payload, validate_selection, normalize_genre,
 )
+from services.trend_service import get_genre_trends
+from services.inspiration_service import build_inspirations
 from services.cast_service import (
     novel_cast_payload, normalize_protagonist, normalize_key_characters,
     sync_cast_to_characters, rename_protagonist_in_planning,
@@ -95,6 +97,29 @@ def download_novel(novel_id):
 def genre_options():
     """题材库：供前端选择主题材/次题材"""
     return success(list_genres())
+
+
+@novel_bp.route('/meta/genres/trends', methods=['GET'])
+def genre_trends():
+    """榜单热门题材：抓取公开榜单聚合，后端缓存 6 小时，refresh=1 强制刷新"""
+    refresh = request.args.get('refresh') in ('1', 'true', 'yes')
+    try:
+        return success(get_genre_trends(force_refresh=refresh))
+    except Exception:
+        logger.exception('读取榜单题材失败')
+        return error('榜单题材暂时不可用，请稍后重试')
+
+
+@novel_bp.route('/meta/inspirations', methods=['GET'])
+def inspiration_cards():
+    """灵感卡片：按题材生成可开书的创意方向，同题材同 seed 输出一致"""
+    genre = (request.args.get('genre') or 'xuanhuan').strip()
+    seed = request.args.get('seed', default=0, type=int) or 0
+    count = request.args.get('count', default=3, type=int) or 3
+    try:
+        return success(build_inspirations(genre, seed=seed, count=count))
+    except ValueError as e:
+        return error(str(e))
 
 
 @novel_bp.route('', methods=['POST'])

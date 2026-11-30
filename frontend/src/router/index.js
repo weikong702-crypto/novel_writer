@@ -3,6 +3,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 const routes = [
     { path: '/', redirect: '/novels' },
     { path: '/novels', name: 'NovelList', component: () => import('@/views/NovelList.vue') },
+    { path: '/inspiration', name: 'Inspiration', component: () => import('@/views/InspirationPage.vue') },
     { path: '/novels/:novelId', name: 'NovelDetail', component: () => import('@/views/NovelEditor.vue') },
     { path: '/novels/:novelId/volumes', name: 'VolumeList', component: () => import('@/views/VolumeManager.vue') },
     { path: '/novels/:novelId/chapters/:chapterId', name: 'ChapterReader', component: () => import('@/views/ChapterReader.vue') },

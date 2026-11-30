@@ -602,6 +602,7 @@ def consistency_fix(chapter_id):
     model = data.get('model')
     issue_description = (data.get('issue_description') or '').strip()
     suggested_fix = (data.get('suggested_fix') or '').strip()
+    original_text = (data.get('original_text') or '').strip()
     if not model:
         return error('必须指定模型名称')
     if not issue_description:
@@ -610,7 +611,7 @@ def consistency_fix(chapter_id):
     try:
         result = apply_consistency_fix(
             chapter_id, issue_description, suggested_fix or issue_description,
-            model, use_remote=data.get('use_remote', False)
+            model, use_remote=data.get('use_remote', False), original_text=original_text
         )
         return success(result, '定向修复已生成，请确认后保存')
     except ValueError as e:

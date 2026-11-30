@@ -153,6 +153,26 @@ async function loadGenres() {
     }
 }
 
+// 从灵感页带入的创意方向：打开新建弹窗并预填标题、题材与简介
+function applyPendingInspiration() {
+    const raw = sessionStorage.getItem('novel_inspiration')
+    if (!raw) return
+    sessionStorage.removeItem('novel_inspiration')
+    try {
+        const idea = JSON.parse(raw)
+        createForm.value = {
+            ...createForm.value,
+            title: idea.title || '',
+            genre: idea.genre || '',
+            custom_tags: Array.isArray(idea.custom_tags) ? idea.custom_tags : [],
+            setting: idea.setting || ''
+        }
+        showCreateDialog.value = true
+    } catch (e) {
+        // 数据损坏时忽略，不影响正常新建
+    }
+}
+
 // 搜索走后端（按标题/简介/总纲匹配），输入防抖
 watch(keyword, () => {
     if (searchTimer) clearTimeout(searchTimer)
@@ -251,6 +271,7 @@ async function continueReading(novel) {
 onMounted(() => {
     loadNovels()
     loadGenres()
+    applyPendingInspiration()
 })
 </script>
 

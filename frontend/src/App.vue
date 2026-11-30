@@ -9,6 +9,7 @@
         </div>
         <nav class="topnav">
           <router-link to="/novels" class="nav-link" active-class="active">小说库</router-link>
+          <router-link to="/inspiration" class="nav-link" active-class="active">灵感</router-link>
           <router-link to="/skills" class="nav-link" active-class="active">Skill 管理</router-link>
         </nav>
         <div class="spacer"></div>

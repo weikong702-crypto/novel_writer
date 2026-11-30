@@ -28,8 +28,14 @@ pnpm-debug.log*
 # 运行产物与缓存
 backend/ai_cache/
 backend/backups/
+backend/data/
 logs/
 *.log
+
+# 数据库导出文件（含 API Key 等敏感配置，不要上传）
+*.sql
+*.sql.gz
+*.dump
 
 # IDE 与系统文件
 .vscode/

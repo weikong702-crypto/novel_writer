@@ -98,6 +98,10 @@ def create_app(config_overrides=None):
         # Pipeline 重启恢复：进程启动时把上次遗留的 running 任务重置为可恢复状态
         _recover_pipeline_tasks(app)
 
+        # 榜单每日 04:00 刷新；启动时若已过 04:00 且缓存过期会立即补更新
+        from services.trend_service import start_daily_scheduler
+        start_daily_scheduler()
+
     # 蓝图
     from routes import register_blueprints
     register_blueprints(app)
