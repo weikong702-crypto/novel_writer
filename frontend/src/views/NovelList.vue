@@ -58,7 +58,8 @@
         </div>
 
         <!-- 新建小说弹窗 -->
-        <el-dialog v-model="showCreateDialog" title="新建小说" width="min(640px, 92vw)" :close-on-click-modal="false">
+        <el-dialog v-model="showCreateDialog" title="新建小说" width="min(640px, 92vw)" :close-on-click-modal="false"
+            class="create-novel-dialog" top="6vh">
             <el-form :model="createForm" label-width="96px" label-position="right">
                 <el-form-item label="小说标题" required>
                     <el-input v-model="createForm.title" placeholder="请输入小说标题" maxlength="60" show-word-limit />
@@ -254,6 +255,23 @@ onMounted(() => {
 </script>
 
 <style scoped>
+/* 弹窗被 teleport 到 body，需用 :global 才能命中；限制表单区高度，保证底部按钮始终可见 */
+:global(.create-novel-dialog .el-dialog__body) {
+    max-height: calc(100vh - 220px);
+    overflow-y: auto;
+    padding-top: 8px;
+}
+
+:global(.create-novel-dialog .el-form-item) {
+    margin-bottom: 16px;
+}
+
+:global(.create-novel-dialog .form-hint) {
+    display: block;
+    margin: 4px 0 0;
+    line-height: 1.5;
+}
+
 .novel-list-page {
     padding: 24px 24px 40px;
     min-height: calc(100vh - 56px);
