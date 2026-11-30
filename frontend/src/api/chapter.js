@@ -211,6 +211,19 @@ export const chapterApi = {
         })
     },
 
+    /** AI 味检测（纯规则，不调用模型）→ {score,grade,level,issues[],structural[]} */
+    async checkAiFlavor(chapterId) {
+        return request.get(`/chapters/${chapterId}/ai-flavor`)
+    },
+
+    /** 一键去 AI 味：段落级定点重写并直接保存 → {content,before,after,rewritten} */
+    async fixAiFlavor(chapterId, model, useRemote = false) {
+        return request.post(`/chapters/${chapterId}/ai-flavor/fix`, {
+            model,
+            use_remote: useRemote
+        })
+    },
+
     /* ---------- 影响分析 / 版本 ---------- */
 
     /**

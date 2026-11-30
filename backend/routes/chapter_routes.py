@@ -15,6 +15,7 @@ from agents import generate_content, iter_generate_content
 from agents.short_content_agent import generate_short_content, iter_generate_short_content
 from models.novel import ChapterVersion, MajorEvent, ReadingProgress
 from services.consistency_checker import check_chapter_consistency, apply_consistency_fix
+from services.style_checker import check_ai_flavor, fix_ai_flavor
 from services.skill_service import record_feedback, get_section
 from services.story_context import build_story_context
 from utils.locks import try_chapter_lock, release_chapter_lock
@@ -1062,3 +1063,60 @@ def save_chapter_outline(chapter_id):
     chapter.outline = data.get('outline', '') or ''
     db.session.commit()
     return success(None, '章纲已保存')
+
+
+# ---------- AI 味检测 / 一键去味 ----------
+@chapter_bp.route('/<int:chapter_id>/ai-flavor', methods=['GET'])
+def ai_flavor_check(chapter_id):
+    """规则化检测正文 AI 味，返回评分、命中项与结构问题（不调用模型）。"""
+    chapter = Chapter.query.get(chapter_id)
+    if not chapter:
+        return error('章节不存在')
+    return success(check_ai_flavor(chapter.content or ''))
+
+
+@chapter_bp.route('/<int:chapter_id>/ai-flavor/fix', methods=['POST'])
+def ai_flavor_fix(chapter_id):
+    """一键去 AI 味：段落级定点重写并直接保存（保存前写入版本历史）。"""
+    data = request.get_json(silent=True) or {}
+    model = data.get('model')
+    if not model:
+        return error('必须指定模型名称')
+
+    chapter = Chapter.query.get(chapter_id)
+    if not chapter:
+        return error('章节不存在')
+    if len((chapter.content or '').strip()) < 120:
+        return error('正文太短，无法检测 AI 味')
+
+    if not try_chapter_lock(chapter_id):
+        return error('本章正在生成中，请稍后再试')
+
+    try:
+        save_version(chapter, operation='ai_flavor_fix')
+        result = fix_ai_flavor(chapter, model, use_remote=data.get('use_remote', False))
+        if not result['changed']:
+            return success(result, '没有可自动改写的句子，正文保持不变')
+
+        chapter.content = result['content']
+        db.session.commit()
+
+        novel = chapter.volume.novel if chapter.volume else None
+        record_feedback(
+            'rewrite',
+            novel_id=novel.id if novel else None,
+            chapter_id=chapter.id,
+            section_key='content.style_rewrite',
+            input_text='一键去AI味',
+            output_text=result['content'],
+            word_count=len(result['content']),
+            duration_ms=0,
+        )
+        return success(
+            result,
+            f"已改写 {result['rewritten']} 段，AI 味评分 {result['before']['score']} → {result['after']['score']}"
+        )
+    except AIServiceError as e:
+        return error(str(e))
+    finally:
+        release_chapter_lock(chapter_id)

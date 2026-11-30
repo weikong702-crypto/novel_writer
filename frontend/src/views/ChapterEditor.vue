@@ -69,6 +69,9 @@
                             <el-button v-if="!isShort" size="small" :loading="checkingConsistency" @click="handleConsistency">
                                 一致性检查
                             </el-button>
+                            <el-button size="small" :loading="checkingAiFlavor" @click="handleAiFlavor">
+                                AI味检测
+                            </el-button>
                             <el-button v-if="!isShort" size="small" :loading="generatingSummary" @click="handleSummary">
                                 生成摘要
                             </el-button>
@@ -227,6 +230,60 @@
             </template>
         </el-dialog>
 
+        <!-- AI 味检测 -->
+        <el-dialog v-model="aiFlavorDialog" title="AI 味检测" width="680px">
+            <div class="ai-flavor-summary">
+                <el-progress type="dashboard" :percentage="aiFlavorResult.score" :width="110"
+                    :color="aiFlavorColor" />
+                <div class="ai-flavor-meta">
+                    <div class="ai-flavor-grade">{{ aiFlavorResult.grade }}</div>
+                    <div class="ai-flavor-sub">
+                        全文 {{ aiFlavorResult.chars }} 字 · 命中 {{ aiFlavorResult.hit_total }} 处
+                        <template v-if="aiFlavorResult.structural?.length">
+                            · {{ aiFlavorResult.structural.length }} 个结构问题
+                        </template>
+                    </div>
+                </div>
+            </div>
+
+            <template v-if="aiFlavorResult.issues?.length">
+                <el-table :data="aiFlavorResult.issues" size="small" class="ai-flavor-table" max-height="240">
+                    <el-table-column prop="label" label="命中项" width="150" show-overflow-tooltip />
+                    <el-table-column prop="count" label="次数" width="60" align="center" />
+                    <el-table-column prop="per_1000_chars" label="每千字" width="72" align="center" />
+                    <el-table-column label="示例" min-width="180">
+                        <template #default="{ row }">
+                            <span class="ai-flavor-sample">{{ (row.samples || []).join(' ｜ ') }}</span>
+                        </template>
+                    </el-table-column>
+                    <el-table-column prop="suggestion" label="改法" min-width="200" show-overflow-tooltip />
+                </el-table>
+            </template>
+
+            <template v-if="aiFlavorResult.structural?.length">
+                <el-divider content-position="left">结构问题</el-divider>
+                <div v-for="(item, idx) in aiFlavorResult.structural" :key="idx" class="ai-flavor-structural">
+                    <div class="structural-title">
+                        <el-tag size="small" type="warning">{{ item.label }}</el-tag>
+                        <span class="structural-detail">{{ item.detail }}</span>
+                    </div>
+                    <div class="structural-suggestion">{{ item.suggestion }}</div>
+                </div>
+            </template>
+
+            <el-alert v-if="!aiFlavorResult.issues?.length && !aiFlavorResult.structural?.length"
+                type="success" :closable="false" show-icon title="未检测到明显 AI 味" />
+
+            <template #footer>
+                <el-button @click="aiFlavorDialog = false">关闭</el-button>
+                <el-button type="primary" :loading="fixingAiFlavor"
+                    :disabled="!aiFlavorResult.issues?.length && !aiFlavorResult.structural?.length"
+                    @click="handleFixAiFlavor">
+                    一键去 AI 味
+                </el-button>
+            </template>
+        </el-dialog>
+
         <!-- 修复候选预览 -->
         <el-dialog v-model="fixPreviewDialog" title="AI 修复候选稿" width="640px">
             <el-alert type="info" :closable="false" show-icon
@@ -315,6 +372,17 @@ const consistencyIssues = ref([])
 const consistencyError = ref('')
 const fixingIndex = ref(-1)
 const fixingAll = ref(false)
+
+const checkingAiFlavor = ref(false)
+const fixingAiFlavor = ref(false)
+const aiFlavorDialog = ref(false)
+const aiFlavorResult = ref({ score: 0, grade: '', chars: 0, hit_total: 0, issues: [], structural: [] })
+const aiFlavorColor = computed(() => {
+    const score = aiFlavorResult.value.score || 0
+    if (score >= 85) return '#67c23a'
+    if (score >= 70) return '#e6a23c'
+    return '#f56c6c'
+})
 const applyingSuggestions = ref(false)
 const fixPreviewDialog = ref(false)
 const fixPreviewText = ref('')
@@ -702,6 +770,53 @@ function severityLabel(severity) {
     return '提示'
 }
 
+async function handleAiFlavor() {
+    if (!(chapter.value.content || '').trim()) {
+        ElMessage.warning('正文为空，无法检测 AI 味')
+        return
+    }
+    checkingAiFlavor.value = true
+    try {
+        const result = await chapterApi.checkAiFlavor(chapterId)
+        aiFlavorResult.value = {
+            score: result?.score ?? 0,
+            grade: result?.grade || '',
+            chars: result?.chars || 0,
+            hit_total: result?.hit_total || 0,
+            issues: Array.isArray(result?.issues) ? result.issues : [],
+            structural: Array.isArray(result?.structural) ? result.structural : [],
+        }
+        aiFlavorDialog.value = true
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        checkingAiFlavor.value = false
+    }
+}
+
+async function handleFixAiFlavor() {
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    fixingAiFlavor.value = true
+    try {
+        const result = await chapterApi.fixAiFlavor(chapterId, model, useRemote)
+        if (result?.content) chapter.value.content = result.content
+        if (result?.after) aiFlavorResult.value = { ...aiFlavorResult.value, ...result.after }
+        if (result?.changed) {
+            ElMessage.success(`已改写 ${result.rewritten || 0} 段，AI 味评分 ${result.before?.score} → ${result.after?.score}`)
+        } else {
+            ElMessage.info('没有可自动改写的句子，正文保持不变')
+        }
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        fixingAiFlavor.value = false
+    }
+}
+
 async function handleFixConsistency(issue) {
     const { model, useRemote } = getSelectedModel()
     if (!model) {
@@ -976,6 +1091,60 @@ onBeforeUnmount(() => {
 .stream-hint {
     font-size: 12px;
     color: #e6a23c;
+}
+
+.ai-flavor-summary {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    margin-bottom: 16px;
+}
+
+.ai-flavor-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.ai-flavor-grade {
+    font-size: 18px;
+    font-weight: 600;
+    color: #303133;
+}
+
+.ai-flavor-sub {
+    font-size: 13px;
+    color: #909399;
+}
+
+.ai-flavor-sample {
+    font-size: 12px;
+    color: #606266;
+}
+
+.ai-flavor-structural {
+    margin-bottom: 12px;
+    padding: 10px 12px;
+    background: #fafafa;
+    border-radius: 8px;
+}
+
+.structural-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 4px;
+}
+
+.structural-detail {
+    font-size: 13px;
+    color: #606266;
+}
+
+.structural-suggestion {
+    font-size: 12px;
+    line-height: 1.6;
+    color: #909399;
 }
 
 .pre-wrap {
