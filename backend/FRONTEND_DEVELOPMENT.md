@@ -1,6 +1,6 @@
 # 小说创作后端 · 前端开发标准与接口文档
 
-> 文档版本：v2（修复后实测版）
+> 文档版本：v3（补充灵感、远程 API 配置与输出容错）
 > 后端根目录：`d:\project\novel_writer\backend`
 > 默认服务地址：`http://127.0.0.1:5000`
 > 本文档所有接口、字段、状态值均以当前源码与实测结果为准，可直接作为前端联调依据。
@@ -30,7 +30,7 @@
 
 ### 1.2 已验证范围
 
-- 自动化测试：`pytest tests`，**31 项全部通过**（临时 SQLite + AI 桩，覆盖 CRUD、边界、AI 编排、流水线、输出确定性）。
+- 自动化测试：`pytest tests`，**124 项全部通过**（临时 SQLite + AI 桩，覆盖 CRUD、边界、AI 编排、流水线、输出确定性、题材与灵感、榜单抓取、短篇流程、Skill 版本、AI 腔检测）。
 - 真实环境联调：MySQL + Ollama（`qwen2.5:7b`），**12 项检查全部通过**（建书 → 总纲 → 卷纲 → 章纲 → AI 改写 → 目录 → 下载 → 异常 → 清理）。
 - 真实正文生成链路另见第 8 节说明。
 - 输出可复现性：相同输入重复 5 次，`qwen2.5:7b`、`qwen3:4b` 预热后偏差率均为 **0%**（详见第 10 节）。
@@ -90,15 +90,16 @@
 
 ## 4. 接口清单
 
-共 **60 个 Method + Path 操作**，无重复路由。
+共 **101 个 Method + Path 操作**，无重复路由。
 
-### 4.1 AI 基础能力（3）
+### 4.1 AI 基础能力（4）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/ai/models` | 获取本地 Ollama 模型名列表，`data` 为 `string[]` |
 | POST | `/api/ai/test-model` | 测试模型可用性，请求 `{model}` |
 | POST | `/api/ai/generate` | 通用生成，请求 `{prompt, model, system_prompt?, schema?}` |
+| POST | `/api/ai/stream` | SSE 流式生成，请求 `{prompt, model, system_prompt?}`；远程模式返回 `code=400` |
 
 `/api/ai/generate` 说明：
 
@@ -106,7 +107,7 @@
 - 缺少 `model` 返回 `code=40001`，缺少 `prompt` 返回 `code=40002`。
 - 该接口用于模型自测，业务页面请优先调用下方业务接口。
 
-### 4.2 小说（9）
+### 4.2 小说（13）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -116,9 +117,13 @@
 | PUT | `/api/novels/{novel_id}` | 更新小说 |
 | DELETE | `/api/novels/{novel_id}` | 删除小说（级联清理全部子数据） |
 | POST | `/api/novels/{novel_id}/generate-outline` | AI 生成总纲 |
+| POST | `/api/novels/{novel_id}/polish` | AI 润色/调整设定或总纲，请求 `{target, content, instruction, model}` |
 | GET | `/api/novels/{novel_id}/outline` | 读取总纲 |
 | PUT | `/api/novels/{novel_id}/outline` | 保存总纲 |
 | GET | `/api/novels/{novel_id}/download` | 下载 TXT，可选 `?volume_id=` |
+| GET | `/api/novels/meta/genres` | 题材库（13 个预设题材） |
+| GET | `/api/novels/meta/genres/trends` | 榜单题材聚合，`?refresh=true` 强制重抓 |
+| GET | `/api/novels/meta/inspirations` | 灵感卡片，`?genre=&seed=&count=` |
 
 创建请求：
 
@@ -166,14 +171,60 @@
 - 该接口**不生成书名与简介**，`title` 需在创建小说时提供。
 - 结构不符返回 `code=400`，`msg` 含「模型输出不符合要求的 JSON 结构」及输出片段，便于定位。
 
-### 4.3 卷（9）
+#### 题材与灵感（`/api/novels/meta/*`）
+
+`GET /api/novels/meta/genres/trends` 返回榜单聚合结果，`refresh=true/1` 强制重抓，否则按缓存（6 小时）返回：
+
+```json
+{
+  "total_books": 120,
+  "hot_genres": [
+    { "key": "xuanhuan", "name": "玄幻", "count": 18, "book_count": 12, "ratio": 0.15,
+      "samples": ["书名一", "书名二"], "sample_kind": "book", "platforms": ["晋江文学城"] }
+  ],
+  "hot_tags": [{ "name": "女强", "count": 3, "platforms": ["晋江文学城"] }],
+  "books": [{ "title": "书名", "source": "晋江文学城", "rank": "月度榜", "genre": "xuanhuan", "genre_name": "玄幻" }],
+  "sources": [{ "key": "jjwxc", "name": "晋江文学城", "unit": "榜", "ok": true, "count": 45, "error": "", "ranks": [] }],
+  "updated_at": "2026-01-01 04:00:00",
+  "next_update_at": "2026-01-02 04:00",
+  "stale": false,
+  "cached": false
+}
+```
+
+- 来源覆盖晋江 5 个榜单（月度/季度/半年/总分/字数，每榜约 9 本）、番茄 37 个男/女频分类、豆瓣图书榜，按「来源 + 书名 + 分类」去重。
+- `sample_kind=category` 表示该题材只有分类信号、没有具体书名（番茄榜单页书名是字体混淆字符，只取分类名）。
+- 单榜失败不影响整体；全部失败时回退旧缓存并置 `stale=true`，无缓存时返回空列表。
+- 榜单每日 04:00 刷新，服务启动时若缓存早于最近一次 04:00 会立即补更新；缓存文件为 `backend/data/trend_cache.json`。
+
+`GET /api/novels/meta/inspirations?genre=xuanhuan&seed=0&count=3` 返回规则生成的创意卡片（不调用模型，同题材同 seed 结果完全一致）：
+
+```json
+{
+  "genre": "xuanhuan",
+  "genre_name": "玄幻",
+  "seed": 0,
+  "cards": [
+    { "title": "焚天归墟", "role": "被宗门判定为废脉的外门弟子", "hook": "核心钩子",
+      "conflict": "核心冲突", "opening": "开篇场景", "tags": ["宗门博弈", "越级战斗"],
+      "pace": "叙事节奏", "genre": "xuanhuan", "genre_name": "玄幻" }
+  ]
+}
+```
+
+- `count` 默认 3，超出范围按 1–6 截断；未知题材或参数非法返回 `code=400`。
+- 前端「用这个开书」通过 `sessionStorage` 把标题、题材、标签与设定带入新建小说弹窗。
+
+### 4.3 卷（11）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
+| POST | `/api/volumes/novels/{novel_id}/plan` | AI 批量规划多卷（`target_count` 默认 12），返回新建卷列表 |
 | POST | `/api/volumes/novels/{novel_id}/volumes` | 手动创建卷 |
 | GET | `/api/volumes/novels/{novel_id}/volumes` | 卷列表 |
 | GET | `/api/volumes/{volume_id}` | 卷详情 |
 | PUT | `/api/volumes/{volume_id}` | 更新卷 |
+| PUT | `/api/volumes/{volume_id}/confirm` | 确认卷纲（`status=confirmed`，需先填写卷纲） |
 | DELETE | `/api/volumes/{volume_id}` | 删除卷（级联章节及相关数据） |
 | POST | `/api/volumes/novels/{novel_id}/volumes/{volume_number}/generate-outline` | AI 生成卷纲（会创建卷记录） |
 | GET | `/api/volumes/{volume_id}/outline` | 读取卷纲 |
@@ -185,7 +236,7 @@
 - 生成卷纲时若该卷号已存在，返回 `code=400`，`msg` 提示卷已存在。
 - 生成卷纲返回的是**卷纲对象**（`volume_number`、`title`、`core_conflict`、`main_enemy`、`key_events`、`start_chapter`、`end_chapter`、`protagonist_change`、`cliffhanger`），**不含卷 ID**；需要 ID 时再调用卷列表接口按 `volume_number` 匹配。
 
-### 4.4 章节（25）
+### 4.4 章节（33）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -200,17 +251,25 @@
 | GET | `/api/chapters/{chapter_id}/outline` | 读章纲 |
 | PUT | `/api/chapters/{chapter_id}/outline` | 存章纲 |
 | POST | `/api/chapters/volumes/{volume_id}/chapters/{chapter_number}/generate-outline` | AI 生成章纲 |
+| POST | `/api/chapters/volumes/{volume_id}/generate-outlines` | 按卷纲批量生成整卷章纲 |
 | POST | `/api/chapters/{chapter_id}/generate-content` | AI 生成正文 |
+| POST | `/api/chapters/{chapter_id}/generate-content/stream` | SSE 流式生成正文（仅本地模型） |
 | POST | `/api/chapters/{chapter_id}/generate-summary` | AI 生成三种摘要 |
 | POST | `/api/chapters/{chapter_id}/modify` | AI 按要求改写全章 |
 | POST | `/api/chapters/{chapter_id}/ai-rewrite` | AI 改写选中段落 |
 | GET | `/api/chapters/{chapter_id}/ai-suggestions` | AI 编辑建议，`?model=` |
+| POST | `/api/chapters/{chapter_id}/apply-suggestions` | 采纳编辑建议 |
 | POST | `/api/chapters/{chapter_id}/check-consistency` | AI 一致性检查 |
+| POST | `/api/chapters/{chapter_id}/fix-consistency` | 单问题定向修复（优先片段修复） |
+| POST | `/api/chapters/{chapter_id}/fix-all-consistency` | 多问题批量修复（最多 8 条） |
 | GET | `/api/chapters/{chapter_id}/impact-analysis` | 修改/删除影响分析，`?type=modify\|delete` |
 | GET | `/api/chapters/{chapter_id}/versions` | 版本历史 |
 | POST | `/api/chapters/{chapter_id}/restore` | 回滚到指定版本 |
+| GET | `/api/chapters/{chapter_id}/ai-flavor` | 规则化 AI 腔检测（评分、命中项，不调用模型） |
+| POST | `/api/chapters/{chapter_id}/ai-flavor/fix` | 一键去 AI 味（段落级定点重写并保存，保留版本） |
 | GET | `/api/chapters/novels/{novel_id}/toc` | 目录树 |
 | GET | `/api/chapters/novels/{novel_id}/major-events` | 重大事件列表 |
+| GET | `/api/chapters/novels/{novel_id}/search` | 全书搜索，`?keyword=&limit=` |
 | GET | `/api/chapters/novels/{novel_id}/reading-progress` | 读取阅读进度 |
 | PUT | `/api/chapters/novels/{novel_id}/reading-progress` | 保存阅读进度 |
 | POST | `/api/chapters/system/backup` | 手动触发数据库备份 |
@@ -314,17 +373,38 @@
 - 列表项：`id`、`version_number`、`operation`（`modify` / `delete` / `generate_content`）、`created_at`、`preview`。
 - `restore` 请求 `{version_id}`，版本不属于该章节时返回 `code=400`。
 
+#### 一致性检查与修复
+
+`check-consistency` 请求 `{model, use_remote?}`，返回 `{has_issues, issues[], chapter_id, status}`。后端会清洗模型输出：
+
+- 兼容模型直接返回数组（包装成 `has_issues` + `issues`）与字符串布尔值（`"true"`/`"false"`）。
+- `severity` 非法值归一化为 `note`，`category` 非法值置空；`description` / `suggested_fix` 等字段按长度截断。
+- 严格 schema 校验失败时会自动改用宽松模式再请求一次。
+
+`fix-consistency` 请求 `{model, issue_description, suggested_fix?, original_text?, use_remote?}`：
+
+- `original_text` 长度 ≥ 8 且能在正文中精确匹配时走「片段修复」：模型只改该片段，后端替换后返回 `{new_content, mode:"patch", replaced_text}`。
+- 片段不可用时回退整章修复，返回 `{new_content, mode:"full"}`；结果过短或过长会被拒绝并返回 `code=400`。
+- 整章修复若明显短于原文，本地模型会追加「输出完整正文」再试一次，远程不重试。
+
+`fix-all-consistency` 请求 `{model, issues[], use_remote?}`，最多处理 8 条问题，返回 `{new_content, fixed_count}`。
+
 #### 阅读进度
 
 请求 `{chapter_id, paragraph_position}`，两者必须为整数，`paragraph_position >= 0`，且章节必须属于该小说，否则 `code=400`。
 
-### 4.5 角色（6）
+### 4.5 角色（11）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | GET | `/api/characters/novels/{novel_id}/characters` | 角色列表 |
 | GET | `/api/characters/characters/{character_id}` | 角色详情 |
 | PUT | `/api/characters/characters/{character_id}` | 更新角色卡 |
+| DELETE | `/api/characters/characters/{character_id}` | 删除角色 |
+| GET | `/api/characters/novels/{novel_id}/items` | 物品/器灵列表 |
+| POST | `/api/characters/novels/{novel_id}/items` | 新增物品/器灵 |
+| PUT | `/api/characters/items/{item_id}` | 更新物品/器灵 |
+| DELETE | `/api/characters/items/{item_id}` | 删除物品/器灵 |
 | GET | `/api/characters/novels/{novel_id}/world-snapshot` | 世界状态快照，`?up_to_chapter=` |
 | POST | `/api/characters/novels/{novel_id}/characters/extract` | 手动提取角色，`{chapter_id, model}` |
 | POST | `/api/characters/novels/{novel_id}/characters/check-consistency` | 角色一致性检查，`{model}` |
@@ -352,7 +432,7 @@
 
 伏笔字段：`id`、`chapter_id`、`buried_chapter_number`、`description`、`importance`（`critical`/`normal`/`minor`）、`status`（`pending`/`filled`/`abandoned`）、`expected_resolve_chapter`、`resolved_chapter_number`、`related_character_ids`（数组）、`notes`、`created_at`、`resolved_at`。
 
-### 4.7 生成流水线（4）
+### 4.7 生成流水线（5）
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
@@ -360,6 +440,7 @@
 | GET | `/api/pipeline/pipelines/{task_id}` | 轮询任务状态 |
 | POST | `/api/pipeline/pipelines/{task_id}/pause` | 暂停 |
 | POST | `/api/pipeline/pipelines/{task_id}/resume` | 继续 |
+| POST | `/api/pipeline/pipelines/{task_id}/cancel` | 取消（当前步骤完成后停止，已生成内容保留） |
 
 启动请求：
 
@@ -385,6 +466,45 @@
 - 只有 `pending` / `running` 可以 `pause`；
 - 只有 `paused` 可以 `resume`；
 - 其余组合返回 `code=400`，`msg` 形如「任务当前状态为 completed，无法暂停」。
+
+### 4.8 远程 API 配置（7）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/remote_api_configs` | 配置列表 |
+| GET | `/api/remote_api_configs/{config_id}` | 配置详情 |
+| POST | `/api/remote_api_configs` | 新增配置 |
+| PUT | `/api/remote_api_configs/{config_id}` | 更新配置 |
+| DELETE | `/api/remote_api_configs/{config_id}` | 删除配置 |
+| POST | `/api/remote_api_configs/{config_id}/activate` | 激活（互斥，仅一条有效） |
+| POST | `/api/remote_api_configs/models` | 不传参返回已配置模型名；传 `{api_base, api_key}` 从远端拉取模型列表 |
+
+配置字段：`id`、`name`、`api_base`、`api_key`、`has_api_key`、`model`、`provider`、`is_active`、`max_tokens`、`temperature`、`created_at`。
+
+- 新增必填 `name`、`api_base`、`api_key`、`model`；`max_tokens` 必须为正整数。
+- `api_key` 只以掩码返回（如 `sk-x****xxxx`），并附带 `has_api_key`；更新时回传空值或含 `*` 的占位符会保留原 Key。
+- `temperature` 无论传什么值都固定为 `0`。
+- 激活一个配置会自动停用其他配置。
+
+### 4.9 Skill 管理（13）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/skills` | 版本列表 |
+| GET | `/api/skills/{version_id}` | 版本详情 |
+| POST | `/api/skills` | 新建版本 |
+| PUT | `/api/skills/{version_id}` | 更新版本 |
+| POST | `/api/skills/{version_id}/activate` | 激活版本 |
+| DELETE | `/api/skills/{version_id}` | 删除非激活版本 |
+| GET | `/api/skills/{version_id}/diff` | 与当前激活版本对比 |
+| GET | `/api/skills/{version_id}/export` | 导出 |
+| POST | `/api/skills/import` | 导入 |
+| GET | `/api/skills/feedback` | 反馈数据分页列表 |
+| GET | `/api/skills/feedback/stats` | 反馈统计 |
+| PUT | `/api/skills/feedback/{log_id}` | 更新反馈记录 |
+| GET | `/api/skills/labels` | 反馈标签 |
+
+默认提示词模板在 `backend/services/skill_service.py`（`DEFAULT_SECTIONS_VERSION=3`），数据库只存运行时版本：空库首次启动自动生成默认版本，已有默认版本按版本号同步代码模板，前端无需关心初始化。
 
 ---
 
@@ -621,7 +741,8 @@ await request('/api/chapters/novels/1/reading-progress', {
 | 资源不存在 | 一般返回 `code=400`；流水线详情返回 `code=404`（HTTP 仍为 200） | 展示空态或返回列表 |
 | 缺少 `model` | `code=400`「必须指定模型名称」 | 生成前必须选择模型 |
 | 模型不存在 | `code=500`，`msg` 含 Ollama 错误 | 提示切换模型 |
-| AI 返回非法 JSON | 后端自动重试（默认 3 次）后失败 | 提供重试按钮，禁止重复点击并发请求 |
+| AI 返回非法 JSON | 自动去 BOM/零宽字符/尾逗号、剥离代码块并按 Schema 归一化；仍失败时本地模型追加纠正提示重试，远程不重试 | 提供重试按钮，禁止重复点击并发请求 |
+| 一致性修复只返回片段 | 片段修复失败自动回退整章；过短/过长结果直接拒绝并返回 `code=400` | 展示 `msg` 并允许重新修复 |
 | 正文为空时生成摘要 | `code=400` | 生成摘要按钮需在正文存在后启用 |
 | 分页 `per_page<=0` | `code=400` | 参数做正整数约束 |
 | 重排缺漏/重复章节 | `code=400` | 提交前校验 `order` 覆盖全卷 |
@@ -649,6 +770,9 @@ cd d:\project\novel_writer\backend
 - `tests/test_api.py`：小说/卷/章 CRUD、阅读导航、分页、重排、进度、目录、下载、级联删除、错误信封。
 - `tests/test_ai_flow.py`：总纲 → 卷纲 → 章纲 → 正文 → 摘要 → 卷摘要全链路，版本回滚、伏笔抽取、影响分析、流水线完成与状态机。
 - `tests/test_determinism.py`：采样参数锁定、相同输入 5 次结果逐字节一致、相同请求只穿透模型一次。
+- `tests/test_trend_service.py` / `tests/test_inspiration_service.py`：榜单抓取聚合、缓存与补更新、灵感卡片确定性。
+- `tests/test_short_story.py`、`tests/test_skill_versions.py`、`tests/test_style_checker.py`、`tests/test_genre_entity.py`：短篇流程、Skill 版本同步、AI 腔检测与题材实体。
+- 当前共 124 项通过。
 - 测试使用临时 SQLite 与 AI 桩，不会写入正式 MySQL 数据。
 - 真实环境工具：`scripts/seed_demo_data.py`（Mock 数据）、`scripts/warmup_model.py`（模型预热）、`scripts/verify_stability.py`（可复现性校验）。
 
@@ -718,6 +842,8 @@ cd d:\project\novel_writer\backend
 
 - 仅 `num_predict`、`num_ctx`、`stop`、`keep_alive` 允许调用方覆盖，其余参数一律忽略。
 - 相同「模型 + 提示词 + 参数」的输出按内容哈希缓存，重复请求直接返回同一份结果，不再访问模型。
+- 远程 API（DeepSeek 等 OpenAI 兼容接口）同样固定 `temperature=0`；本地模型 JSON 格式失败会追加纠正提示重试，远程不重试以节省额度。
+- 灵感卡片不经过模型，由规则 + `hashlib` 稳定索引生成，与 `temperature` 无关。
 
 配置项：
 
@@ -787,7 +913,8 @@ cd d:\project\novel_writer\backend
 ## 11. 已知限制
 
 1. 无鉴权、无多用户隔离：所有数据对任何调用方可见，请勿直接暴露公网。
-2. 无 SSE / WebSocket：AI 生成为同步请求，流水线靠轮询。
-3. 远程 AI 配置模型（`RemoteAPIConfig`）已存在且 `call_ollama(use_remote=True)` 可用，但**没有对应的 CRUD 接口**，当前只能通过数据库配置。
-4. 数据库迁移历史与初始建库脚本存在差异，现有 MySQL 库已通过增量迁移补齐；全新环境建议使用 `flask db upgrade` 并核对第 5 节字段。
-5. 备份依赖本机 `mysqldump` 可执行文件，未安装时接口返回 `code=500`。
+2. SSE 仅覆盖正文生成与通用生成（且仅本地模型）：流水线仍靠轮询，远程 API 走同步请求。
+3. 远程 API 配置（`RemoteAPIConfig`）已提供完整 CRUD、激活与模型列表接口（见 4.8），Key 存本地数据库并以掩码返回；数据库与 `.env` 不要上传或提交。
+4. 榜单抓取依赖晋江/番茄/豆瓣的公开页面结构，改版或断网时自动降级为旧缓存；番茄只取分类名作为题材信号。
+5. 数据库迁移历史与初始建库脚本存在差异，现有 MySQL 库已通过增量迁移补齐；全新环境建议使用 `flask db upgrade` 并核对第 5 节字段。
+6. 备份依赖本机 `mysqldump` 可执行文件，未安装时接口返回 `code=500`。

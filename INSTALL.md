@@ -160,6 +160,18 @@ npm install
 npm install --registry=https://registry.npmmirror.com
 ```
 
+### 7. 配置模型与远程 API（首次启动后）
+
+初始化顺序可以概括为：**建 MySQL 库 → 复制 `.env.example` 为 `.env` → 迁移/启动 → 打开设置页配置模型与远程 API**。
+
+启动并打开 `http://127.0.0.1:5173` 后，点右上角「设置」：
+
+1. **本地模型**：确认 Ollama 在线，选择默认模型（如 `qwen2.5:7b`）。
+2. **远程 API 配置**（可选）：新增一条 OpenAI 兼容配置，填写名称、接口地址（如 `https://api.deepseek.com/v1`）、Key、模型名，可先「测试」或拉取模型列表，再点「激活」。Key 保存在本地数据库，界面与接口只显示掩码，例如 `sk-x****xxxx`。
+3. 激活远程配置后，模型选择器的「远程 API 模型」分组即可选用。
+
+> 不要把自己的 Key 写进代码或 `.env.example`。别人克隆项目后，只需在自己的设置页填写自己的 Key。
+
 ## 四、启动项目
 
 ### 方式一：一键启动（推荐）
@@ -205,7 +217,7 @@ Invoke-RestMethod http://127.0.0.1:5000/api/novels
 Invoke-RestMethod http://127.0.0.1:5000/api/novels/meta/genres
 ```
 
-预期：测试全部通过，构建无报错，两个接口均返回 `code: 200`。
+预期：测试全部通过（当前为后端 124 项），构建无报错，两个接口均返回 `code: 200`。
 
 ## 六、可选脚本
 
@@ -224,7 +236,18 @@ cd backend
 .\venv\Scripts\python.exe scripts\verify_stability.py
 ```
 
-## 七、常见问题
+## 七、Skill 与数据存放说明
+
+本项目的数据库与缓存都不随仓库上传，别人克隆后也能得到一致的默认 Skill：
+
+- **默认模板写在代码里**：全部默认提示词片段位于 `backend/services/skill_service.py`，`DEFAULT_SECTIONS_VERSION = 3`。
+- **数据库只存运行时版本**：空库首次启动会自动执行 `init_default_skill()` 生成一条默认版本；已有默认版本会按版本号同步代码模板，用户自建版本不受影响。
+- **因此不必上传数据库**：不提交数据库也能拿到同一套默认 Skill；在界面里另外保存的自定义 Skill 版本、小说数据、远程 API 配置都只存在本地库，不会随 Git 过去。
+- **缓存与产物**：榜单缓存位于 `backend/data/trend_cache.json`，AI 结果缓存在 `backend/ai_cache/`，二者均由程序自动生成。
+
+`.gitignore` 已忽略 `backend/data/`、`backend/ai_cache/`、`backend/backups/`、`*.sql`、`*.sql.gz`、`*.dump` 与 `.env`。请不要手动提交数据库导出文件，它们可能包含远程 API 的 Key。
+
+## 八、常见问题
 
 | 现象 | 原因与处理 |
 |---|---|
@@ -235,6 +258,8 @@ cd backend
 | `EADDRINUSE 5000 / 5173` | 端口被占用：`netstat -ano | findstr :5000`，结束对应 PID 后重启 |
 | Ollama 报 `model not found` | 未 `ollama pull` 对应模型，或 `.env` 中模型名不一致 |
 | 生成很慢或超时 | 本地 7B 模型首次加载较慢；可先运行 `warmup_model.py`，或改用更小模型/远程 API |
+| 灵感页题材为空或提示榜单不可用 | 榜单需要访问晋江/番茄/豆瓣，网络不通时只展示旧缓存；确认能访问外网后点「刷新榜单」重试，缓存文件为 `backend/data/trend_cache.json` |
+| 远程 API 报 401 / 额度不足 | 在「设置 → 远程 API 配置」检查 Key 与接口地址，重新测试或更换 Key；远程调用不重试以避免重复扣费 |
 | PowerShell 提示禁止运行脚本 | 直接使用 `start.bat`，或执行 `powershell -ExecutionPolicy Bypass -File 脚本.ps1` |
 | `npm install` 很慢 | 使用 npmmirror 镜像 |
 | 前端请求 404 | 确认 Vite 代理 `/api` 指向 `http://127.0.0.1:5000` |
