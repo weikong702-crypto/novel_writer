@@ -112,6 +112,9 @@ def _new_volume(novel_id, volume_number, result):
         existing.summary = volume_outline_text(result)
         existing.planned_chapters = _planned_chapters(result)
         existing.outline_data = json.dumps(result, ensure_ascii=False)
+        # 卷纲被 AI 重写后，已确认或已生成章纲的卷需要退回待确认，避免继续沿用旧章纲
+        if existing.status in ('confirmed', 'chapters_ready'):
+            existing.status = 'draft'
         return existing
     volume = Volume(
         novel_id=novel_id,

@@ -61,8 +61,12 @@
                     </div>
                 </div>
                 <div class="side-footer">
-                    <el-button size="small" :loading="generatingVolume" @click="handleGenerateVolume">
-                        AI 生成下一卷大纲
+                    <el-button size="small" type="primary" :loading="generatingVolume"
+                        :disabled="!currentVolume" @click="handleRegenerateVolume">
+                        AI 重写选中卷大纲
+                    </el-button>
+                    <el-button size="small" :loading="generatingVolume" @click="handleGenerateNextVolume">
+                        新增下一卷
                     </el-button>
                 </div>
             </el-card>
@@ -585,7 +589,41 @@ async function handleSaveAndConfirm() {
     }
 }
 
-async function handleGenerateVolume() {
+async function handleRegenerateVolume() {
+    if (!currentVolume.value) {
+        ElMessage.warning('请先在左侧选择一个卷')
+        return
+    }
+    const volume = currentVolume.value
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    try {
+        await ElMessageBox.confirm(
+            `将调用 AI 重写「第${volume.volume_number}卷 ${volume.title}」的卷纲，当前卷纲会被覆盖（可先保存）。确定继续？`,
+            'AI 重写卷纲',
+            { type: 'warning', confirmButtonText: '开始重写', cancelButtonText: '取消' }
+        )
+    } catch {
+        return
+    }
+    generatingVolume.value = true
+    try {
+        await volumeApi.generateOutline(novelId, volume.volume_number, model, useRemote)
+        ElMessage.success('卷大纲已重写，请检查后重新确认')
+        const keepId = volume.id
+        await loadVolumes()
+        currentVolumeId.value = keepId
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        generatingVolume.value = false
+    }
+}
+
+async function handleGenerateNextVolume() {
     const { model, useRemote } = getSelectedModel()
     if (!model) {
         ElMessage.warning('请先选择模型')
@@ -594,8 +632,8 @@ async function handleGenerateVolume() {
     const nextNumber = volumes.value.reduce((max, v) => Math.max(max, v.volume_number), 0) + 1
     try {
         await ElMessageBox.confirm(
-            `将调用 AI 生成第 ${nextNumber} 卷大纲，并自动创建这一卷。确定继续？`,
-            'AI 生成卷纲',
+            `将在末尾新增第 ${nextNumber} 卷并调用 AI 生成卷纲。若故事已在本卷收尾，通常无需再加。确定继续？`,
+            '新增下一卷',
             { type: 'info', confirmButtonText: '开始生成', cancelButtonText: '取消' }
         )
     } catch {
