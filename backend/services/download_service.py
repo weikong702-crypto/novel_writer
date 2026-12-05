@@ -85,18 +85,25 @@ def build_novel_text(novel_id: int, volume_id: int = None) -> str:
     return "\n".join(lines)
 
 
+def _safe_filename(name: str, fallback: str) -> str:
+    """去掉文件名里的非法字符，避免浏览器把它替换成随机名字"""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', '_', (name or '').strip())
+    cleaned = cleaned.strip('._ ')
+    return cleaned or fallback
+
+
 def get_download_filename(novel_id: int, volume_id: int = None) -> str:
-    """生成下载文件名"""
+    """生成下载文件名：优先使用小说名（按卷下载时追加卷名）"""
     novel = Novel.query.get(novel_id)
     if not novel:
         raise ValueError("小说不存在")
-    base = novel.title.replace(" ", "_") if novel.title else "novel"
+    base = _safe_filename(novel.title, f"novel_{novel_id}")
     if (novel.writing_mode or 'long') == 'short' and volume_id:
         raise ValueError('短篇作品不支持按卷下载')
     if volume_id:
         vol = Volume.query.get(volume_id)
         if not vol:
             raise ValueError("卷不存在或不属于该小说")
-        vol_label = vol.title or f"vol_{vol.volume_number}"
+        vol_label = _safe_filename(vol.title, f"第{vol.volume_number}卷")
         return f"{base}_{vol_label}.txt"
     return f"{base}.txt"

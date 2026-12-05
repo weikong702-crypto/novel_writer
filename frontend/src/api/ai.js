@@ -96,6 +96,11 @@ export const aiApi = {
         return request.post('/ai/generate', data)
     },
 
+    /** 立即卸载本地模型，释放显存降温 */
+    async unloadModels() {
+        return request.post('/ai/unload', {})
+    },
+
     /** 流式生成，逐 token 回调 */
     streamGenerate
 }

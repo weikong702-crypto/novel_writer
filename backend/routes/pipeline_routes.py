@@ -14,6 +14,7 @@ def start_pipeline():
     volume_number = data.get('volume_number', 1)
     model = data.get('model')
     auto_continue = bool(data.get('auto_continue', False))
+    use_remote = bool(data.get('use_remote', False))
 
     if not novel_id or not model:
         return error('缺少 novel_id 或 model')
@@ -26,7 +27,8 @@ def start_pipeline():
         return error('短篇作品无需整卷流水线，请在正文页分段生成')
 
     try:
-        task_id = start_volume_pipeline(novel_id, volume_number, model, auto_continue)
+        task_id = start_volume_pipeline(novel_id, volume_number, model,
+                                        auto_continue, use_remote=use_remote)
         return success({'task_id': task_id}, '流水线已启动')
     except ValueError as e:
         return error(str(e))

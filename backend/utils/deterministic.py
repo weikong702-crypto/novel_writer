@@ -48,9 +48,12 @@ DETERMINISTIC_OPTIONS = {
 
 DEFAULT_LENGTH_OPTIONS = {
 
-    'num_predict': 16384,
+    'num_predict': int(os.getenv('OLLAMA_NUM_PREDICT', '16384')),
 
-    'num_ctx': 16384,
+    # 上下文窗口决定显存占用与发热。本项目的章纲+记忆+规则提示词较长，
+    # 低于 12k 会直接报 "prompt longer than context length"，因此默认保留 16k；
+    # 机器吃力时可用 OLLAMA_NUM_CTX 下调（例如 12288）换取更低温度。
+    'num_ctx': int(os.getenv('OLLAMA_NUM_CTX', '16384')),
 
 }
 
@@ -60,7 +63,31 @@ ALLOWED_OVERRIDES = {
 
     'repeat_penalty', 'presence_penalty', 'frequency_penalty',
 
+    'num_thread', 'num_gpu',
+
 }
+
+# 降低发热的可选开关（默认不启用，需显式设置环境变量）：
+
+# OLLAMA_NUM_THREAD=6  限制 CPU 线程数，减少 CPU 满载发热
+
+# OLLAMA_NUM_GPU=20    只把部分层放到显卡，其余交给 CPU，显著降低显卡温度
+
+for _env_key, _option_key in (('OLLAMA_NUM_THREAD', 'num_thread'),
+
+                              ('OLLAMA_NUM_GPU', 'num_gpu')):
+
+    _env_value = os.getenv(_env_key)
+
+    if _env_value:
+
+        try:
+
+            DEFAULT_LENGTH_OPTIONS[_option_key] = int(_env_value)
+
+        except ValueError:
+
+            logger.warning(f'环境变量 {_env_key}={_env_value} 不是整数，已忽略')
 
 # Ollama 请求体顶层字段（不属于 options）。
 
@@ -68,9 +95,13 @@ ALLOWED_OVERRIDES = {
 
 # 思考阶段要 220s 以上，关闭后 <1s，且不影响输出确定性。
 
+# keep_alive 控制模型在显存中的驻留时间：空闲后及时卸载，避免显卡长期满载发热。
+
 OLLAMA_REQUEST_FLAGS = {
 
     'think': False,
+
+    'keep_alive': os.getenv('OLLAMA_KEEP_ALIVE', '30s'),
 
 }
 

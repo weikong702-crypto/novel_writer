@@ -162,6 +162,31 @@ def generate_volume_summary(volume_id: int, model: str, use_remote: bool = False
     logger.info(f"卷{volume.volume_number}群组摘要生成完成")
 
 
+def refresh_volume_summary_if_complete(volume_id: int, model: str, use_remote: bool = False) -> bool:
+    """本卷章节齐备且都已有摘要时，重算卷级摘要；否则直接跳过。
+
+    正文每次更新后都会调用，但只有「整卷写完」才真正触发一次模型调用，
+    避免按章顺序生成时每章都额外跑一次卷摘要。返回是否执行了重算。
+    """
+    volume = Volume.query.get(volume_id)
+    if not volume:
+        return False
+    chapters = Chapter.query.filter_by(volume_id=volume_id)\
+        .order_by(Chapter.chapter_number).all()
+    if not chapters:
+        return False
+    planned = volume.planned_chapters or 0
+    # 卷里还缺章（规划了但尚未生成）时不算写完
+    if planned and len(chapters) < planned:
+        return False
+    # 必须所有章节都有正文与摘要，卷摘要才是完整可靠的
+    if not all((ch.content or '').strip() and (ch.detailed_summary or '').strip()
+               for ch in chapters):
+        return False
+    generate_volume_summary(volume_id, model, use_remote=use_remote)
+    return True
+
+
 def extract_major_events(chapter_id: int, model: str, use_remote: bool = False):
     """从单章中提取重大事件"""
     chapter = Chapter.query.get(chapter_id)

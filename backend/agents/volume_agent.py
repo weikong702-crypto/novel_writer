@@ -5,6 +5,7 @@ from services.ai_service import call_ollama
 from services.skill_service import get_section, record_feedback
 from services.story_context import build_story_context
 from agents.schemas import VOLUME_OUTLINE_SCHEMA, VOLUME_PLAN_SCHEMA
+from services.scale_service import long_scale, plan_scale_block
 from models import Volume, Novel
 from config import db
 
@@ -168,7 +169,11 @@ def plan_volumes(novel_id: int, target_count: int, model: str, use_remote: bool 
         raise ValueError('小说不存在')
     if not (novel.outline or '').strip():
         raise ValueError('请先保存主线总纲，再规划分卷')
-    target_count = max(1, min(int(target_count or 12), 30))
+    # 未显式指定卷数时，按全书目标字数自动推导（百万字长篇约 20+ 卷），
+    # 避免过去固定 12 卷导致体量卡在几十万字、只能手动加卷。
+    if not target_count:
+        target_count = long_scale(novel.target_words)['volumes']
+    target_count = max(1, min(int(target_count), 40))
     existing = Volume.query.filter_by(novel_id=novel_id).order_by(Volume.volume_number).all()
     existing_info = [
         {'volume_number': v.volume_number, 'title': v.title, 'summary': v.summary}
@@ -179,6 +184,7 @@ def plan_volumes(novel_id: int, target_count: int, model: str, use_remote: bool 
         existing_volumes=json.dumps(existing_info, ensure_ascii=False) if existing_info else '暂无',
     )
     prompt += '\n\n【统一故事上下文】\n' + build_story_context(novel)
+    prompt += plan_scale_block(novel.target_words)
     prompt += get_section('volume.output_constraint')
     prompt += '''\n\n【分卷质量硬约束】
 1. 禁止用重复标题、重复核心大事件或同义换皮事件凑卷数。
@@ -191,6 +197,7 @@ def plan_volumes(novel_id: int, target_count: int, model: str, use_remote: bool 
         model=model,
         temperature=0,
         use_remote=use_remote,
+        remote_max_tokens=8000,
     )
     planned = result.get('volumes', []) if isinstance(result, dict) else []
     if not isinstance(planned, list) or not planned:

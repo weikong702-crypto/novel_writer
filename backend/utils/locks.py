@@ -70,3 +70,24 @@ def force_release_all():
             if lock.locked():
                 lock.release()
         _lock_mgr._locks.clear()
+
+
+# 全局模型调用闸门：同一时刻只允许一个本地推理任务占用显卡。
+# 流水线、单章生成、润色、一致性检查同时触发时，多路并发会让显存打满、
+# 风扇长期满转甚至直接把驱动跑崩，因此必须串行。
+_model_lock = threading.Lock()
+
+
+def acquire_model_slot(timeout=1800):
+    acquired = _model_lock.acquire(timeout=timeout)
+    if not acquired:
+        logger.warning(f"等待模型空闲超时 ({timeout}s)")
+    return acquired
+
+
+def release_model_slot():
+    if _model_lock.locked():
+        try:
+            _model_lock.release()
+        except RuntimeError:
+            pass

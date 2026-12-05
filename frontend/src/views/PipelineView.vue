@@ -56,7 +56,7 @@
                     <el-button v-if="finished" @click="resetTask">清除任务</el-button>
                 </div>
                 <el-alert v-if="task.status === 'failed'" type="error" :closable="false" show-icon
-                    title="任务失败，请检查后端日志与模型可用性" />
+                    :title="task.current_step || '任务失败，请检查后端日志与模型可用性'" />
             </div>
         </el-card>
     </div>
@@ -150,16 +150,13 @@ async function handleStart() {
         ElMessage.warning('请先选择模型')
         return
     }
-    if (useRemote) {
-        ElMessage.warning('流水线仅支持本地模型')
-        return
-    }
     starting.value = true
     try {
         const result = await pipelineApi.startVolume({
             novel_id: Number(novelId),
             volume_number: volumeNumber.value,
             model,
+            use_remote: useRemote,
             auto_continue: autoContinue.value
         })
         ElMessage.success('流水线已启动')

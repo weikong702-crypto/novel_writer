@@ -5,6 +5,7 @@ from services.ai_service import call_ollama
 from services.skill_service import get_section, record_feedback
 from services.cast_service import build_cast_rules
 from services.story_context import build_story_context
+from services.scale_service import outline_scale_block
 from agents.schemas import OUTLINE_SCHEMA
 from models import Novel
 from config import db
@@ -187,6 +188,8 @@ def generate_outline(novel_id: int, model: str, use_remote: bool = False) -> dic
     for key, val in template_data.items():
         prompt = prompt.replace(key, val)
     prompt += '\n\n【统一故事上下文】\n' + build_story_context(novel, include_outline=False)
+    # 按全书目标字数放大卷数与关键节点；追加在模板之后，即使激活的 Skill 模板是旧版也能生效。
+    prompt += outline_scale_block(novel.target_words)
     prompt += get_section('outline.output_constraint')
 
     started_at = time.time()
@@ -195,7 +198,8 @@ def generate_outline(novel_id: int, model: str, use_remote: bool = False) -> dic
         schema=OUTLINE_SCHEMA,
         model=model,
         temperature=0,
-        use_remote=use_remote
+        use_remote=use_remote,
+        remote_max_tokens=8000
     )
 
     novel.global_summary = result.get("main_plot", "")

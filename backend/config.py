@@ -54,6 +54,11 @@ class Config:
     AI_CACHE_ENABLED = os.getenv('AI_CACHE_ENABLED', '1') == '1'
     AI_CACHE_DIR = os.getenv('AI_CACHE_DIR', os.path.join(os.path.dirname(__file__), 'ai_cache'))
 
+    # 散热控制：本地模型每次推理后停顿若干秒，批量生成时每章之间再停顿一次，
+    # 让风扇转速和温度有机会回落，避免连续几个小时满载。
+    AI_CALL_COOLDOWN = float(os.getenv('AI_CALL_COOLDOWN', '3'))
+    AI_CHAPTER_COOLDOWN = float(os.getenv('AI_CHAPTER_COOLDOWN', '20'))
+
 
 def create_app(config_overrides=None):
     app = Flask(__name__)
@@ -61,7 +66,7 @@ def create_app(config_overrides=None):
     if config_overrides:
         app.config.update(config_overrides)
     db.init_app(app)
-    cors.init_app(app)
+    cors.init_app(app, expose_headers=['Content-Disposition'])
     migrate.init_app(app, db, compare_type=True)
 
     with app.app_context():

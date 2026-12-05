@@ -10,9 +10,14 @@
             <template #header>
                 <div class="card-header">
                     <span>本地模型（Ollama）</span>
-                    <el-button size="small" :icon="Refresh" :loading="loadingModels" @click="loadLocalModels">
-                        刷新
-                    </el-button>
+                    <div>
+                        <el-button size="small" :loading="unloadingModels" @click="unloadLocalModels">
+                            释放显存（降温）
+                        </el-button>
+                        <el-button size="small" :icon="Refresh" :loading="loadingModels" @click="loadLocalModels">
+                            刷新
+                        </el-button>
+                    </div>
                 </div>
             </template>
             <el-table :data="localModels" v-loading="loadingModels" size="small">
@@ -149,6 +154,7 @@ const router = useRouter()
 const userSettings = useUserSettings()
 
 const loadingModels = ref(false)
+const unloadingModels = ref(false)
 const localModels = ref([])
 
 const loadingRemote = ref(false)
@@ -184,6 +190,18 @@ async function loadLocalModels() {
         // 拦截器已提示
     } finally {
         loadingModels.value = false
+    }
+}
+
+async function unloadLocalModels() {
+    unloadingModels.value = true
+    try {
+        await aiApi.unloadModels()
+        ElMessage.success('已卸载本地模型，显存与温度会立即回落')
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        unloadingModels.value = false
     }
 }
 

@@ -1,16 +1,21 @@
 """AI 味检测与一键去味。
 
-检测完全基于规则（确定性、可复现），分两类：
+检测基于可复现的文本特征（确定性、不随机）：
 1. 强规则：套话收束、情绪套话、空泛氛围等，命中即扣分；
 2. 弱规则：然而/不禁/缓缓这类本身正常的词，只有密度超标才算 AI 味；
-3. 结构规则：段落长度过于均匀、段首重复、几乎没有对话。
+3. 结构规则：段落长度过于均匀、段首重复、几乎没有对话；
+4. 统计特征：句长波动、长句占比、六字片段重复率、段首连接词比例、
+   「地」字副词密度、用字丰富度——这些指标比关键词更接近"文风指纹"。
 
 去味复用正文生成里的段落级定点重写，只改表达不改剧情。
+另有 analyze_ai_flavor：调用模型做句级诊断（确定性 temperature=0），
+给出"像 AI 的具体句子 + 原因 + 改写示范"，补足纯规则的可解释性。
 """
 import re
 import statistics
 
 from agents.content_agent import AI_STYLE_RULES, _rewrite_ai_style
+from services.ai_service import call_ollama
 
 # (正则, 展示名, 每千字阈值)：密度超过阈值才提示
 DENSITY_RULES = [
@@ -25,6 +30,8 @@ DENSITY_RULES = [
     (r'似乎', '「似乎」', 1.5),
     (r'与此同时', '过渡词「与此同时」', 0.5),
 ]
+
+SENTENCE_CONNECTORS = ('然而', '但是', '于是', '因此', '所以', '随后', '接着', '与此同时')
 
 STRONG_SUGGESTIONS = {
     '总结式收束': '删掉“刚刚开始/路还很长”这类总结，改用具体动作或场景收尾。',
@@ -104,10 +111,13 @@ def check_ai_flavor(text):
     structural = _structural_checks(text)
     deduction += sum(item['penalty'] for item in structural)
 
+    metrics = _stylometric_metrics(text)
+    deduction += sum(item['penalty'] for item in metrics)
+
     issues.sort(key=lambda item: (-item['count'], item['label']))
 
     score = max(20, min(100, round(100 - deduction)))
-    if not issues and not structural:
+    if not issues and not structural and not any(m['penalty'] for m in metrics):
         score = 100
 
     if score >= 85:
@@ -127,7 +137,94 @@ def check_ai_flavor(text):
         'hit_total': sum(item['count'] for item in issues),
         'issues': issues,
         'structural': structural,
+        'metrics': metrics,
     }
+
+
+def _stylometric_metrics(text):
+    """文风统计指标：只做确定性计算，用来解释"为什么像 AI"。"""
+    metrics = []
+    plain = re.sub(r'\s+', '', text)
+
+    sentences = [s.strip() for s in re.split(r'[。！？!?…]+', text) if len(s.strip()) >= 4]
+    if len(sentences) >= 12:
+        lengths = [len(s) for s in sentences]
+        mean = statistics.mean(lengths)
+        cv = statistics.pstdev(lengths) / mean if mean else 0
+        if mean >= 12 and cv < 0.28:
+            metrics.append({
+                'key': 'sentence_length',
+                'label': '句长变化太小',
+                'value': f'句长波动 {cv:.2f}',
+                'penalty': 6,
+                'verdict': f'{len(sentences)} 句平均 {int(mean)} 字，长短几乎没有变化',
+                'suggestion': '真人写作会按情绪和节奏忽长忽短；把部分长句拆开、短句合并，制造呼吸感。',
+            })
+        long_ratio = sum(1 for length in lengths if length >= 60) / len(lengths)
+        if long_ratio >= 0.5:
+            metrics.append({
+                'key': 'long_sentence',
+                'label': '长句堆叠',
+                'value': f'长句占比 {long_ratio * 100:.0f}%',
+                'penalty': 4,
+                'verdict': '超过一半的句子都在 60 字以上',
+                'suggestion': '连续长句会让阅读失去节奏，紧张处改用短句、动作句。',
+            })
+
+    if len(plain) >= 400:
+        gram = 6
+        grams = [plain[i:i + gram] for i in range(0, len(plain) - gram + 1)]
+        if grams:
+            repeat_ratio = 1 - len(set(grams)) / len(grams)
+            if repeat_ratio >= 0.08:
+                metrics.append({
+                    'key': 'ngram_repeat',
+                    'label': '六字片段重复',
+                    'value': f'重复率 {repeat_ratio * 100:.1f}%',
+                    'penalty': 5,
+                    'verdict': '相同字串反复出现，句子结构趋于模板化',
+                    'suggestion': '检查重复的句式（如"他缓缓地……"），换主语、换语序或直接改写动作。',
+                })
+
+        unique_ratio = len(set(plain)) / len(plain)
+        if len(plain) >= 800 and unique_ratio < 0.18:
+            metrics.append({
+                'key': 'vocabulary',
+                'label': '用字重复',
+                'value': f'用字丰富度 {unique_ratio * 100:.1f}%',
+                'penalty': 5,
+                'verdict': '整章用字范围偏窄，容易读起来单调',
+                'suggestion': '增加具体名词、动作动词和感官细节，减少反复使用同一批形容词。',
+            })
+
+    if len(sentences) >= 10:
+        connector_count = sum(
+            1 for sentence in sentences if sentence.startswith(SENTENCE_CONNECTORS)
+        )
+        connector_ratio = connector_count / len(sentences)
+        if connector_ratio >= 0.12:
+            metrics.append({
+                'key': 'connector_start',
+                'label': '段首连接词过多',
+                'value': f'连接词开头 {connector_ratio * 100:.0f}%',
+                'penalty': 4,
+                'verdict': f'{connector_count} 个句子以"然而/于是/因此"等开头',
+                'suggestion': '删掉一半转折词，直接用动作或事件承接，行文会更利落。',
+            })
+
+    if len(plain) >= 600:
+        adverb_per_1000 = len(re.findall(r'[\u4e00-\u9fa5]地', plain)) * 1000 / len(plain)
+        if adverb_per_1000 >= 5:
+            metrics.append({
+                'key': 'adverb_di',
+                'label': '「地」字副词偏多',
+                'value': f'每千字 {adverb_per_1000:.1f} 次',
+                'penalty': 4,
+                'verdict': '大量"缓缓地/轻轻地/默默地"式状语',
+                'suggestion': '把副词换成具体动作：不是"缓缓地站起来"，而是"扶着桌沿站起，膝盖发软"。',
+            })
+
+    return metrics
 
 
 def _structural_checks(text):
@@ -168,6 +265,98 @@ def _structural_checks(text):
             })
 
     return items
+
+
+AI_ANALYSIS_SCHEMA = {
+    'type': 'object',
+    'required': ['verdict', 'score', 'samples'],
+    'properties': {
+        'verdict': {'type': 'string', 'minLength': 2, 'maxLength': 200},
+        'score': {'type': 'integer'},
+        'samples': {
+            'type': 'array',
+            'maxItems': 8,
+            'items': {
+                'type': 'object',
+                'required': ['quote', 'reason', 'rewrite'],
+                'properties': {
+                    'quote': {'type': 'string', 'maxLength': 120},
+                    'reason': {'type': 'string', 'maxLength': 150},
+                    'rewrite': {'type': 'string', 'maxLength': 200},
+                },
+            },
+        },
+    },
+}
+
+AI_ANALYSIS_PROMPT = """你是中文小说编辑，专门识别"AI 写作腔"。请阅读下面的正文，找出最像 AI 写的句子。
+
+【正文】
+{content}
+
+【判断依据（只用这些依据，不要空泛评价）】
+1. 情绪是否直接说破（"心中一紧""涌起一阵"），而不是用动作或生理反应表现；
+2. 是否用空泛氛围句凑字数（"空气仿佛凝固""时间静止了"）；
+3. 比喻是否套路化（"宛如""像是……的缩影"）；
+4. 句子结构是否雷同（连续的主谓宾短句、排比、对仗）；
+5. 是否有总结式收束、金句式感慨；
+6. 对话是否像解说而非真人说话。
+
+【输出要求】
+- verdict：一句话总体判断（不超过 60 字）；
+- score：0-100，越高表示越像真人写的；
+- samples：最多 6 条，每条给出 quote（原文原句，必须能在正文中找到）、reason（为什么像 AI，15 字以上）、rewrite（改写示范，保持原意）。
+
+只输出 JSON，不要任何解释文字。"""
+
+
+def analyze_ai_flavor(chapter, model, use_remote=False):
+    """调用模型做句级诊断：返回总体判断、AI 相似度与"像 AI 的具体句子+原因+改写"。"""
+    text = (chapter.content or '').strip()
+    if len(text) < 120:
+        raise ValueError('正文太短，至少 120 字才能做深度分析')
+
+    prompt = AI_ANALYSIS_PROMPT.format(content=text[:6000])
+    result = call_ollama(
+        prompt=prompt,
+        schema=AI_ANALYSIS_SCHEMA,
+        model=model,
+        temperature=0,
+        max_retries=2,
+        use_remote=use_remote,
+        lenient=True,
+    )
+
+    if not isinstance(result, dict):
+        raise ValueError('模型返回的分析结果格式不正确，请重试')
+
+    try:
+        ai_score = int(float(result.get('score', 0)))
+    except (TypeError, ValueError):
+        ai_score = 0
+    ai_score = max(0, min(100, ai_score))
+
+    samples = []
+    for item in result.get('samples') or []:
+        if not isinstance(item, dict):
+            continue
+        quote = str(item.get('quote', '') or '').strip()
+        reason = str(item.get('reason', '') or '').strip()
+        rewrite = str(item.get('rewrite', '') or '').strip()
+        if not quote:
+            continue
+        samples.append({
+            'quote': quote[:120],
+            'reason': reason[:150],
+            'rewrite': rewrite[:200],
+            'matched': quote in text,
+        })
+
+    return {
+        'verdict': str(result.get('verdict', '') or '').strip()[:200],
+        'score': ai_score,
+        'samples': samples[:8],
+    }
 
 
 def fix_ai_flavor(chapter, model, use_remote=False, max_rounds=2, max_paragraphs=8):

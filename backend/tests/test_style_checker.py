@@ -51,3 +51,20 @@ def test_structural_paragraph_uniformity():
     labels = {item['label'] for item in result['structural']}
     assert '段落长度过于均匀' in labels
     assert '段首表达重复' in labels
+
+
+def test_stylometric_metrics_detect_template_text():
+    sentence = '然而他缓缓地抬起头，看着窗外的雨，心里想起了昨天的事情。'
+    text = '\n\n'.join([sentence for _ in range(24)])
+    result = check_ai_flavor(text)
+    keys = {item['key'] for item in result['metrics']}
+    assert 'sentence_length' in keys
+    assert 'connector_start' in keys
+    assert 'adverb_di' in keys
+    assert result['score'] < 100
+    assert all(item['suggestion'] for item in result['metrics'])
+
+
+def test_ai_flavor_detection_is_deterministic():
+    assert check_ai_flavor(AI_TEXT) == check_ai_flavor(AI_TEXT)
+    assert check_ai_flavor(CLEAN_TEXT) == check_ai_flavor(CLEAN_TEXT)

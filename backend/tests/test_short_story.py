@@ -90,10 +90,14 @@ def test_short_mode_cannot_switch(client):
     assert Novel.query.get(data['id']).writing_mode == 'short'
 
 
-def test_long_novel_rejects_target_words(client):
+def test_long_novel_defaults_and_accepts_target_words(client):
+    """长篇现在用 target_words 表示全书目标字数：默认约 100 万，且可随时调高。"""
     nid = _payload(client.post('/api/novels', json={'title': '长篇'}))['data']['id']
-    body = _payload(client.put(f'/api/novels/{nid}', json={'target_words': 6000}))
-    assert body['code'] == 400
+    assert Novel.query.get(nid).target_words == 1_000_000
+
+    body = _payload(client.put(f'/api/novels/{nid}', json={'target_words': 1_500_000}))
+    assert body['code'] == 200
+    assert Novel.query.get(nid).target_words == 1_500_000
 
 
 # ---------------- 章节形态与保护 ----------------

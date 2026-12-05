@@ -29,7 +29,8 @@ def plan_novel_volumes(novel_id):
     if not model:
         return error('必须指定模型名称')
     try:
-        target_count = int(data.get('target_count', 12))
+        raw = data.get('target_count')
+        target_count = int(raw) if raw not in (None, '') else None
         result = plan_volumes(
             novel_id, target_count, model, use_remote=data.get('use_remote', False))
         return success({

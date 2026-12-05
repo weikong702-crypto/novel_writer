@@ -49,16 +49,24 @@ def extract_foreshadowings(chapter_id: int, model: str, use_remote: bool = False
     prompt = get_section('foreshadow.extract').format(content=chapter.content[:6000])
 
     started_at = time.time()
+    # lenient=True：远程模型偶尔返回的伏笔条目缺 description，
+    # 严格校验会把整批当失败抛错；宽松模式下交由此处自行捞取可用描述，
+    # 捞不到就当成"本章无伏笔"，绝不影响正文已保存的结果。
     result = call_ollama(
         prompt=prompt,
         schema=FORESHADOW_SCHEMA,
         model=model,
         temperature=0,
-        use_remote=use_remote
+        use_remote=use_remote,
+        lenient=True,
     )
 
     saved = []
-    for item in result.get("foreshadowings", []):
+    items = result.get("foreshadowings", []) if isinstance(result, dict) else (
+        result if isinstance(result, list) else [])
+    for item in items:
+        if not isinstance(item, dict):
+            continue
         description = (item.get("description") or item.get("content") or "").strip()
         if not description:
             continue

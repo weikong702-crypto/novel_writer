@@ -1,4 +1,5 @@
 import threading
+import time
 from flask import current_app
 from loguru import logger
 from config import db
@@ -8,10 +9,29 @@ from agents.chapter_agent import generate_chapter_outline
 from agents.content_agent import generate_content
 from agents.summary_agent import generate_summary
 from services.summary_compression import generate_volume_summary
+from services.ai_service import friendly_ai_error
 from utils.locks import _lock_mgr
 
 _task_events = {}
 _task_lock = threading.Lock()
+
+# 任务是否走远程 API。流水线线程与任务同生命周期，进程重启后任务本就无法续跑，
+# 因此用内存映射即可，不必新增数据库字段。
+_task_remote = {}
+
+
+def _chapter_cooldown():
+    """每章之间停顿，让显卡温度和风扇转速回落（测试环境跳过）。"""
+    if current_app.config.get('TESTING'):
+        return
+    seconds = current_app.config.get('AI_CHAPTER_COOLDOWN', 20)
+    try:
+        seconds = float(seconds)
+    except (TypeError, ValueError):
+        seconds = 0
+    if seconds > 0:
+        logger.info(f'散热停顿 {seconds:.0f}s 后继续下一章')
+        time.sleep(seconds)
 
 
 def _check_novel_not_busy(novel_id: int):
@@ -42,7 +62,8 @@ def _check_novel_not_busy(novel_id: int):
         logger.info(f"已自动清理 {len(stale)} 个遗留的暂停任务")
 
 
-def start_volume_pipeline(novel_id: int, volume_number: int, model: str, auto_continue: bool = False) -> int:
+def start_volume_pipeline(novel_id: int, volume_number: int, model: str,
+                          auto_continue: bool = False, use_remote: bool = False) -> int:
     """启动整卷生成流水线，返回 task_id。"""
     novel = Novel.query.get(novel_id)
     if not novel:
@@ -71,6 +92,7 @@ def start_volume_pipeline(novel_id: int, volume_number: int, model: str, auto_co
         event.set()
     with _task_lock:
         _task_events[task_id] = {'event': event, 'cancel': cancel_flag}
+        _task_remote[task_id] = bool(use_remote)
 
     thread = threading.Thread(
         target=_run_pipeline,
@@ -181,6 +203,7 @@ def _run_pipeline(app, task_id: int, volume_number: int,
             return
 
         auto_continue = event.is_set()
+        use_remote = _task_remote.get(task_id, False)
         volume = None
 
         try:
@@ -188,7 +211,8 @@ def _run_pipeline(app, task_id: int, volume_number: int,
             task.progress = 5
             db.session.commit()
             logger.info(f"任务{task_id}: 生成卷{volume_number}大纲...")
-            volume_outline = generate_volume_outline(novel.id, volume_number, task.model)
+            volume_outline = generate_volume_outline(novel.id, volume_number, task.model,
+                                                     use_remote=use_remote)
             volume = Volume.query.filter_by(novel_id=novel.id, volume_number=volume_number).first()
             if not volume:
                 raise RuntimeError("卷大纲生成后未创建卷记录")
@@ -223,7 +247,7 @@ def _run_pipeline(app, task_id: int, volume_number: int,
                     logger.info(f"任务{task_id} 取消于第{ch_num}章大纲前")
                     return
                 logger.info(f"任务{task_id}: 生成第{ch_num}章大纲 ({ch_num}/{total_chapters})")
-                generate_chapter_outline(volume.id, ch_num, task.model)
+                generate_chapter_outline(volume.id, ch_num, task.model, use_remote=use_remote)
                 task.progress = min(60, 15 + ch_num / total_chapters * 45)
                 db.session.commit()
                 if not _wait_or_cancel(task_id, event, cancel_flag, task):
@@ -244,9 +268,11 @@ def _run_pipeline(app, task_id: int, volume_number: int,
                     logger.info(f"任务{task_id} 取消于第{ch.chapter_number}章正文前")
                     return
                 logger.info(f"任务{task_id}: 生成第{ch.chapter_number}章正文 ({i+1}/{len(chapters)})")
-                generate_content(ch.id, task.model)
+                generate_content(ch.id, task.model, use_remote=use_remote)
                 task.progress = min(97, 61 + (i + 1) / len(chapters) * 36)
                 db.session.commit()
+                if i < len(chapters) - 1:
+                    _chapter_cooldown()
                 if not _wait_or_cancel(task_id, event, cancel_flag, task):
                     logger.info(f"任务{task_id} 取消于第{ch.chapter_number}章正文后")
                     return
@@ -257,7 +283,7 @@ def _run_pipeline(app, task_id: int, volume_number: int,
             for ch in chapters:
                 db.session.refresh(ch)
                 if ch.status == 'completed' and not ch.detailed_summary:
-                    generate_summary(ch.id, task.model)
+                    generate_summary(ch.id, task.model, use_remote=use_remote)
 
             task.progress = 100
             task.status = 'completed'
@@ -265,7 +291,7 @@ def _run_pipeline(app, task_id: int, volume_number: int,
             logger.info(f"任务{task_id} 完成")
 
             try:
-                generate_volume_summary(volume.id, task.model)
+                generate_volume_summary(volume.id, task.model, use_remote=use_remote)
             except Exception as e:
                 logger.warning(f"卷摘要生成失败: {e}")
 
@@ -275,6 +301,7 @@ def _run_pipeline(app, task_id: int, volume_number: int,
             if task and task.status != 'cancelled':
                 task.status = 'failed'
                 task.progress = -1
+                task.current_step = f'失败：{friendly_ai_error(e)[:120]}'
                 db.session.commit()
             if task and task.status == 'cancelled':
                 logger.info(f"任务{task_id} 已由用户取消，不视为失败")
@@ -283,3 +310,4 @@ def _run_pipeline(app, task_id: int, volume_number: int,
         finally:
             with _task_lock:
                 _task_events.pop(task_id, None)
+                _task_remote.pop(task_id, None)

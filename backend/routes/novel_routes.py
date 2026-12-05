@@ -19,6 +19,7 @@ from flask import request, send_file
 from loguru import logger
 from utils import error, success
 from services.short_service import validate_target_words, get_short_chapter
+from services.scale_service import normalize_long_target_words
 from . import novel_bp
 from services.download_service import build_novel_text, get_download_filename
 from models.novel import (
@@ -140,7 +141,11 @@ def create_novel():
     if writing_mode not in ('long', 'short'):
         return error('作品模式仅支持长篇或短篇')
     try:
-        target_words = validate_target_words(data.get('target_words')) if writing_mode == 'short' else None
+        if writing_mode == 'short':
+            target_words = validate_target_words(data.get('target_words'))
+        else:
+            # 长篇用 target_words 表示全书目标字数，缺省按约 100 万，驱动分卷规模
+            target_words = normalize_long_target_words(data.get('target_words'))
     except ValueError as e:
         return error(str(e))
     novel = Novel(title=title, writing_mode=writing_mode, target_words=target_words)
@@ -268,13 +273,14 @@ def update_novel(novel_id):
     if 'writing_mode' in data and data.get('writing_mode') != (novel.writing_mode or 'long'):
         return error('作品模式创建后不可切换')
     if 'target_words' in data:
-        if (novel.writing_mode or 'long') != 'short' and data.get('target_words') not in (None, ''):
-            return error('长篇作品无需设置短篇目标字数')
-        if (novel.writing_mode or 'long') == 'short':
-            try:
+        try:
+            if (novel.writing_mode or 'long') == 'short':
                 novel.target_words = validate_target_words(data.get('target_words'))
-            except ValueError as e:
-                return error(str(e))
+            else:
+                # 长篇：target_words 表示全书目标字数，用于推导分卷/总章规模
+                novel.target_words = normalize_long_target_words(data.get('target_words'))
+        except ValueError as e:
+            return error(str(e))
     previous_protagonist = normalize_protagonist(novel.protagonist_setting)
     if 'title' in data:
         title = (data.get('title') or '').strip()
@@ -307,8 +313,10 @@ def update_novel(novel_id):
         sync_cast_to_characters(novel, previous_protagonist=previous_protagonist)
         rename_protagonist_in_planning(novel, previous_protagonist=previous_protagonist)
     db.session.commit()
-    if (novel.writing_mode or 'long') == 'short' and novel.target_words != previous_target_words:
-        return success(None, '目标字数已保存；重新生成大纲或正文后按新篇幅执行，已有内容不会被自动覆盖')
+    if novel.target_words != previous_target_words:
+        if (novel.writing_mode or 'long') == 'short':
+            return success(None, '目标字数已保存；重新生成大纲或正文后按新篇幅执行，已有内容不会被自动覆盖')
+        return success(None, '全书目标字数已保存；重新生成总纲或分卷后按新规模执行，已有内容不会被自动覆盖')
     return success(None, '更新成功，人物设定已同步到角色卡')
 
 

@@ -1,4 +1,5 @@
 import json
+import time
 import requests
 from loguru import logger
 from models import RemoteAPIConfig
@@ -17,23 +18,37 @@ class RemoteAIService:
             "Content-Type": "application/json"
         }
         url = f"{self.config.api_base.rstrip('/')}/chat/completions"
-        try:
-            resp = requests.post(url, headers=headers, json=payload, timeout=60)
-            resp.raise_for_status()
-            return resp.json()
-        except requests.exceptions.HTTPError as e:
-            detail = ""
+        # 远程链路偶发连接重置/读超时（正文/修改建议长上下文时更明显），
+        # 这里做有限次重试：连接类错误和 5xx 退避重试，4xx 直接抛出。
+        max_attempts = 3
+        last_exc = None
+        for attempt in range(1, max_attempts + 1):
             try:
-                detail = resp.json().get("error", {}).get("message", resp.text[:200])
-            except:
-                detail = resp.text[:200]
-            raise RuntimeError(f"API 请求失败 (HTTP {resp.status_code}): {detail}")
-        except requests.exceptions.Timeout:
-            raise TimeoutError("远程 API 请求超时")
-        except requests.exceptions.ConnectionError:
-            raise ConnectionError("无法连接到远程 API 服务器")
-        except Exception as e:
-            raise RuntimeError(f"未知错误: {str(e)}")
+                resp = requests.post(url, headers=headers, json=payload, timeout=120)
+                if resp.status_code >= 500 and attempt < max_attempts:
+                    time.sleep(1.5 * attempt)
+                    continue
+                resp.raise_for_status()
+                return resp.json()
+            except requests.exceptions.HTTPError as e:
+                detail = ""
+                try:
+                    detail = resp.json().get("error", {}).get("message", resp.text[:200])
+                except Exception:
+                    detail = resp.text[:200]
+                raise RuntimeError(f"API 请求失败 (HTTP {resp.status_code}): {detail}")
+            except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
+                last_exc = e
+                if attempt < max_attempts:
+                    time.sleep(1.5 * attempt)
+                    continue
+                if isinstance(e, requests.exceptions.Timeout):
+                    raise TimeoutError("远程 API 请求超时")
+                raise ConnectionError("无法连接到远程 API 服务器")
+            except Exception as e:
+                raise RuntimeError(f"未知错误: {str(e)}")
+        # 理论上不会走到这里
+        raise RuntimeError(f"远程 API 请求失败: {last_exc}")
 
     def chat_completion(self, messages: list, schema: dict = None,
                         temperature: float = None, max_tokens: int = None) -> str:
@@ -47,7 +62,11 @@ class RemoteAIService:
         )
         cached = get_cached(key)
         if cached is not None:
-            return json.loads(cached) if schema else cached
+            if not isinstance(cached, str):
+                cached = json.dumps(cached, ensure_ascii=False)
+            if schema:
+                return json.loads(cached)
+            return cached
 
         payload = {
             "model": self.config.model,
@@ -63,7 +82,7 @@ class RemoteAIService:
             payload["response_format"] = {"type": "json_object"}
         data = self._request(payload)
         content = data["choices"][0]["message"]["content"]
-        store_cache(key, {'response': content})
+        store_cache(key, content)
         if schema:
             return json.loads(content)
         return content

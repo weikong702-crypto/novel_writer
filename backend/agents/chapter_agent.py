@@ -1,5 +1,8 @@
 import json
+import re
 import time
+
+from loguru import logger
 
 from services.ai_service import call_ollama
 from services.skill_service import get_section, record_feedback
@@ -101,6 +104,7 @@ def _existing_info(volume_id):
             'chapter_number': ch.chapter_number,
             'title': ch.title or '',
             'outline': ch.outline or '',
+            'core_event': _extract_core_event(ch.outline),
             'has_content': bool(ch.content),
         }
         for ch in chapters
@@ -111,6 +115,115 @@ def _apply_outline(chapter, result):
     chapter.title = result.get('title') or chapter.title or f"第{chapter.chapter_number}章"
     chapter.outline = chapter_outline_text(result)
     chapter.status = 'completed' if chapter.content else 'outline'
+
+
+def _norm_text(text):
+    return re.sub(r'[^\w\u4e00-\u9fff]', '', text or '').lower()
+
+
+def _extract_core_event(outline_text):
+    """从已保存的可读章纲里提取『本章核心事件』行，用于重复比对。
+
+    旧数据/批量规划的 outline 可能是整段文本，这里尽量抽出核心事件那一行；
+    抽不到时返回空串，由调用方退化为整段比对。
+    """
+    if not outline_text:
+        return ''
+    m = re.search(r'本章核心事件[：:]\s*(.+)', outline_text)
+    return (m.group(1) or '').strip() if m else ''
+
+
+def _title_key(text):
+    """标题比较键：去掉标点和"的/了"这类虚词，"影子的裂痕"与"影子裂痕"视为同一标题。"""
+    return _norm_text(text).replace('的', '').replace('了', '')
+
+
+def _shingle_set(text, size=12):
+    """字符级 n-gram 集合，用于抓核心事件被换皮重写的情况。"""
+    t = _norm_text(text)
+    if len(t) < size:
+        return set()
+    return {t[i:i + size] for i in range(len(t) - size + 1)}
+
+
+def _too_similar(text_a, text_b, title_mode=False):
+    """标题/核心事件的重复判定：归一化相等、长前缀相同、12字切片重合或二元组重合度过高。"""
+    if title_mode:
+        key_a, key_b = _title_key(text_a), _title_key(text_b)
+        if key_a and key_a == key_b:
+            return True
+    a, b = _norm_text(text_a), _norm_text(text_b)
+    if not a or not b:
+        return False
+    if a == b:
+        return True
+    if len(a) >= 12 and len(b) >= 12 and a[:12] == b[:12]:
+        return True
+    # 12 字切片重合率 >= 40%：核心事件常被同义换皮重写，二元组（2字）太松抓不到
+    sa, sb = _shingle_set(a), _shingle_set(b)
+    if sa and sb:
+        if len(sa & sb) / len(sa | sb) >= 0.4:
+            return True
+    grams_a = {a[i:i + 2] for i in range(len(a) - 1)}
+    grams_b = {b[i:i + 2] for i in range(len(b) - 1)}
+    if not grams_a or not grams_b:
+        return False
+    return len(grams_a & grams_b) / len(grams_a | grams_b) >= 0.5
+
+
+def _find_outline_conflict(result, existing_info, exclude_number=None):
+    """检查生成的章纲是否与已有章节重复，返回冲突描述（无冲突返回空串）。"""
+    title = result.get('title') or ''
+    event = result.get('core_event') or ''
+    for info in existing_info:
+        if exclude_number and info.get('chapter_number') == exclude_number:
+            continue
+        old_title = info.get('title') or ''
+        # 核心事件与核心事件比：旧 outline 存的是整段可读文本，先抽出核心事件那一行；
+        # 抽不到才退化为整段比对，避免短句 core_event 被长文本稀释而漏判。
+        old_event = info.get('core_event') or _extract_core_event(info.get('outline') or '')
+        old_outline = info.get('outline') or ''
+        if title and old_title and _too_similar(title, old_title, title_mode=True):
+            return f"标题与第{info['chapter_number']}章《{old_title}》重复"
+        compare_target = old_event if old_event else old_outline
+        if event and compare_target and _too_similar(event, compare_target):
+            return f"核心事件与第{info['chapter_number']}章重复"
+    return ''
+
+
+def _chapter_anchor_hint(volume_data, chapter_number, total_chapters):
+    """把卷纲关键事件按章节位置分配到各章，避免模型每章都写同一个桥段。"""
+    key_events = volume_data.get('key_events') or []
+    if not isinstance(key_events, list) or not key_events:
+        return ''
+    total = max(int(total_chapters or 1), 1)
+    index = min(len(key_events) - 1, int((max(chapter_number, 1) - 1) * len(key_events) / total))
+    span_start = int(index * total / len(key_events)) + 1
+    step = chapter_number - span_start + 1
+    return (
+        f"\n\n【本章任务锚点（必须遵守）】\n"
+        f"本卷第 {chapter_number} 章，对应卷纲关键事件第 {index + 1} 条：{key_events[index]}\n"
+        f"该关键事件拆到第 {span_start} 章起推进，本章是本事件下的第 {max(step, 1)} 个推进步骤，"
+        f"只能写这一步的新场景与新信息，不得重复其他关键事件或其他章节已经完成的情节。"
+    )
+
+
+def _build_forbidden_block(existing_info, extra_titles, chapter_number):
+    lines = ['\n\n【已写过，绝对禁止重复】']
+    for info in existing_info:
+        if info.get('chapter_number') == chapter_number:
+            continue
+        core_event = (info.get('core_event') or _extract_core_event(info.get('outline') or '')
+                      or (info.get('outline') or '').split('\n')[0].replace('本章核心事件：', ''))
+        lines.append(f"- 第{info['chapter_number']}章《{info.get('title') or ''}》：{core_event[:60]}")
+    for title in extra_titles:
+        if title:
+            lines.append(f"- 本次已被否决的重复标题：《{title}》")
+    lines.append(
+        "上面的场景、事件、推进方式、标题全部不得再用。"
+        "必须换新的地点、新的人物动作、新的信息增量，写出与前文明显不同的情节。"
+    )
+    return '\n'.join(lines)
 
 
 def generate_chapter_outline(volume_id: int, chapter_number: int, model: str, use_remote: bool = False) -> dict:
@@ -139,6 +252,7 @@ def generate_chapter_outline(volume_id: int, chapter_number: int, model: str, us
         total_chapters_in_volume=total_chapters,
     )
     prompt += '\n\n【统一故事上下文】\n' + build_story_context(novel)
+    prompt += _chapter_anchor_hint(volume_data, chapter_number, total_chapters)
     prompt += get_section('chapter.output_constraint')
 
     started_at = time.time()
@@ -146,6 +260,28 @@ def generate_chapter_outline(volume_id: int, chapter_number: int, model: str, us
         prompt=prompt, schema=CHAPTER_OUTLINE_SCHEMA, model=model,
         temperature=0, use_remote=use_remote,
     )
+
+    # 小模型会反复写同一个桥段（同标题、同核心事件），必须校验后带禁止清单重写。
+    conflict = _find_outline_conflict(result, existing_info, exclude_number=chapter_number)
+    rejected_titles = [result.get('title') or '']
+    for attempt in range(2):
+        if not conflict:
+            break
+        logger.warning(f'第{chapter_number}章章纲重复（{conflict}），第 {attempt + 1} 次重写')
+        retry_prompt = prompt + _build_forbidden_block(existing_info, rejected_titles, chapter_number)
+        result = call_ollama(
+            prompt=retry_prompt, schema=CHAPTER_OUTLINE_SCHEMA, model=model,
+            temperature=0, use_remote=use_remote,
+        )
+        rejected_titles.append(result.get('title') or '')
+        conflict = _find_outline_conflict(result, existing_info, exclude_number=chapter_number)
+
+    if conflict:
+        raise ValueError(
+            f'第{chapter_number}章章纲连续 3 次与已有章节重复（{conflict}），已拒绝保存。'
+            f'请调整卷纲关键事件，或换用更强的模型重新生成。'
+        )
+
     chapter = Chapter.query.filter_by(volume_id=volume_id, chapter_number=chapter_number).first()
     if not chapter:
         chapter = Chapter(volume_id=volume_id, chapter_number=chapter_number)
@@ -197,10 +333,27 @@ def generate_batch_chapter_outlines(volume_id: int, chapter_count: int, model: s
         prompt=prompt, schema=CHAPTER_BATCH_OUTLINE_SCHEMA, model=model,
         temperature=0, use_remote=use_remote, timeout=900,
         extra_options={'num_predict': 16384},
+        remote_max_tokens=8000,
     )
     planned = result.get('chapters', []) if isinstance(result, dict) else []
     if not isinstance(planned, list) or not planned:
         raise ValueError('模型未返回有效章纲，请重试')
+
+    # 整批校验：标题/核心事件重复属于凑数内容，整批拒绝保存
+    seen = [{k: v for k, v in info.items()} for info in existing_info]
+    for chapter_number, item in enumerate(planned[:total], 1):
+        if not isinstance(item, dict):
+            continue
+        probe = {'title': item.get('title') or '', 'core_event': item.get('core_event') or ''}
+        conflict = _find_outline_conflict(probe, seen, exclude_number=chapter_number)
+        if conflict:
+            raise ValueError(
+                f'章纲规划出现重复内容（第{chapter_number}章{conflict}），已整批拒绝保存。'
+                f'请减少章数或换用更强的模型重试。'
+            )
+        seen.append({'chapter_number': chapter_number, 'title': probe['title'],
+                     'outline': probe['core_event'], 'core_event': probe['core_event'],
+                     'has_content': False})
 
     chapter_map = {ch.chapter_number: ch for ch in chapters}
     touched = []

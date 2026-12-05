@@ -271,11 +271,42 @@
                 </div>
             </template>
 
+            <template v-if="aiFlavorResult.metrics?.length">
+                <el-divider content-position="left">文本特征（统计指标）</el-divider>
+                <div v-for="item in aiFlavorResult.metrics" :key="item.key" class="ai-flavor-structural">
+                    <div class="structural-title">
+                        <el-tag size="small" :type="item.penalty ? 'warning' : 'success'">{{ item.label }}</el-tag>
+                        <span class="structural-detail">{{ item.value }} · {{ item.verdict }}</span>
+                    </div>
+                    <div class="structural-suggestion">{{ item.suggestion }}</div>
+                </div>
+            </template>
+
+            <el-divider content-position="left">AI 深度分析</el-divider>
+            <div v-if="aiAnalysisLoading" v-loading="true" class="ai-analysis-loading">
+                正在让模型逐句诊断，请稍候…
+            </div>
+            <template v-else-if="aiAnalysis">
+                <div class="ai-analysis-verdict">
+                    <el-tag size="small" type="info">AI 相似度 {{ 100 - aiAnalysis.score }}</el-tag>
+                    <span>{{ aiAnalysis.verdict || '模型未给出总体判断' }}</span>
+                </div>
+                <el-table v-if="aiAnalysis.samples?.length" :data="aiAnalysis.samples" size="small" max-height="240">
+                    <el-table-column prop="quote" label="疑似 AI 句" min-width="200" show-overflow-tooltip />
+                    <el-table-column prop="reason" label="原因" min-width="160" show-overflow-tooltip />
+                    <el-table-column prop="rewrite" label="改写示范" min-width="200" show-overflow-tooltip />
+                </el-table>
+                <el-empty v-else description="模型没有指出明显 AI 句" :image-size="60" />
+            </template>
+            <el-alert v-else type="info" :closable="false" show-icon
+                title="规则检测只能看词频和结构；点右下角「AI 深度分析」让模型逐句诊断，会给出具体句子和改写示范。" />
+
             <el-alert v-if="!aiFlavorResult.issues?.length && !aiFlavorResult.structural?.length"
-                type="success" :closable="false" show-icon title="未检测到明显 AI 味" />
+                type="success" :closable="false" show-icon title="规则检测未发现明显 AI 味" />
 
             <template #footer>
                 <el-button @click="aiFlavorDialog = false">关闭</el-button>
+                <el-button :loading="aiAnalysisLoading" @click="handleAiAnalyze">AI 深度分析</el-button>
                 <el-button type="primary" :loading="fixingAiFlavor"
                     :disabled="!aiFlavorResult.issues?.length && !aiFlavorResult.structural?.length"
                     @click="handleFixAiFlavor">
@@ -376,7 +407,9 @@ const fixingAll = ref(false)
 const checkingAiFlavor = ref(false)
 const fixingAiFlavor = ref(false)
 const aiFlavorDialog = ref(false)
-const aiFlavorResult = ref({ score: 0, grade: '', chars: 0, hit_total: 0, issues: [], structural: [] })
+const aiFlavorResult = ref({ score: 0, grade: '', chars: 0, hit_total: 0, issues: [], structural: [], metrics: [] })
+const aiAnalysis = ref(null)
+const aiAnalysisLoading = ref(false)
 const aiFlavorColor = computed(() => {
     const score = aiFlavorResult.value.score || 0
     if (score >= 85) return '#67c23a'
@@ -776,6 +809,7 @@ async function handleAiFlavor() {
         return
     }
     checkingAiFlavor.value = true
+    aiAnalysis.value = null
     try {
         const result = await chapterApi.checkAiFlavor(chapterId)
         aiFlavorResult.value = {
@@ -785,12 +819,29 @@ async function handleAiFlavor() {
             hit_total: result?.hit_total || 0,
             issues: Array.isArray(result?.issues) ? result.issues : [],
             structural: Array.isArray(result?.structural) ? result.structural : [],
+            metrics: Array.isArray(result?.metrics) ? result.metrics : [],
         }
         aiFlavorDialog.value = true
     } catch (e) {
         // 拦截器已提示
     } finally {
         checkingAiFlavor.value = false
+    }
+}
+
+async function handleAiAnalyze() {
+    const { model, useRemote } = getSelectedModel()
+    if (!model) {
+        ElMessage.warning('请先选择模型')
+        return
+    }
+    aiAnalysisLoading.value = true
+    try {
+        aiAnalysis.value = await chapterApi.analyzeAiFlavor(chapterId, model, useRemote)
+    } catch (e) {
+        // 拦截器已提示
+    } finally {
+        aiAnalysisLoading.value = false
     }
 }
 
@@ -817,6 +868,12 @@ async function handleFixAiFlavor() {
     }
 }
 
+function fixPreviewTooShort(text) {
+    const base = (chapter.value.content || '').length
+    const minimum = Math.max(80, Math.floor(base * 0.5))
+    return !text || text.length < minimum
+}
+
 async function handleFixConsistency(issue) {
     const { model, useRemote } = getSelectedModel()
     if (!model) {
@@ -830,7 +887,7 @@ async function handleFixConsistency(issue) {
             issue.description, issue.suggested_fix, issue.original_text || '', useRemote
         )
         fixPreviewPending = result?.new_content || ''
-        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+        if (fixPreviewTooShort(fixPreviewPending)) {
             ElMessage.error('AI 未返回有效修复内容')
             return
         }
@@ -855,7 +912,7 @@ async function handleFixAll() {
         const issues = consistencyIssues.value.map(({ description, suggested_fix }) => ({ description, suggested_fix }))
         const result = await chapterApi.fixAllConsistency(chapterId, model, issues, useRemote)
         fixPreviewPending = result?.new_content || ''
-        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+        if (fixPreviewTooShort(fixPreviewPending)) {
             ElMessage.error('AI 未返回有效修复内容')
             return
         }
@@ -883,7 +940,7 @@ async function handleApplySuggestions() {
             useRemote
         )
         fixPreviewPending = result?.new_content || ''
-        if (!fixPreviewPending || fixPreviewPending.length < 200) {
+        if (fixPreviewTooShort(fixPreviewPending)) {
             ElMessage.error('AI 未返回有效修改内容')
             return
         }
@@ -1139,6 +1196,24 @@ onBeforeUnmount(() => {
 .structural-detail {
     font-size: 13px;
     color: #606266;
+}
+
+.ai-analysis-loading {
+    height: 90px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: #909399;
+    font-size: 13px;
+}
+
+.ai-analysis-verdict {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 10px;
+    font-size: 13px;
+    color: #303133;
 }
 
 .structural-suggestion {

@@ -58,8 +58,29 @@ FORESHADOW_RESULT = {
 }
 
 
-def _long_text(n=2200):
-    return ('少年抬头看向山门，雨丝顺着剑锋滑落。' * (n // 20 + 1))[:n]
+_SCENE_CLAUSES = [
+    '雨丝压低了屋檐，石阶上浮着一层薄雾',
+    '远处的钟声断断续续，惊起檐下的麻雀',
+    '他攥紧袖口的补丁，把怀表塞回贴身的口袋',
+    '风从巷口灌进来，卷起墙根的碎纸',
+    '车窗外的灯一盏盏后退，像被谁随手抹去',
+    '楼道里的声控灯忽明忽暗，照出墙皮上的裂痕',
+    '桌上的凉茶浮着茶梗，杯沿留着一圈水渍',
+    '广播里的女声重复着同一句提醒，尾音发颤',
+]
+
+
+def _long_text(n=2200, offset=0):
+    """生成逐句不同的正文桩，避免被跨章去重误判为复写。"""
+    parts = []
+    total = 0
+    index = offset
+    while total < n:
+        index += 1
+        sentence = f'第{index}步，{_SCENE_CLAUSES[index % len(_SCENE_CLAUSES)]}。'
+        parts.append(sentence)
+        total += len(sentence)
+    return '\n\n'.join(parts)[:n]
 
 
 @pytest.fixture()
@@ -78,6 +99,14 @@ def fake_ai(monkeypatch):
         json.dumps(FORESHADOW_RESULT)))
     monkeypatch.setattr(content_agent, 'call_ollama', lambda **kw: '章末悬念：山门外传来脚步声。')
     monkeypatch.setattr(content_agent, '_call_raw', lambda prompt, model, timeout=300, use_remote=False: _long_text())
+    # 这些用例验证的是编排/长度/补写逻辑，桩文本天然重复；
+    # 去重规则本身由 test_content_dedupe.py 单独覆盖。
+    monkeypatch.setattr(content_agent, '_cross_chapter_dedupe',
+                        lambda text, prev, keep_ratio=0.55: (text, 0.0, []))
+    monkeypatch.setattr(content_agent, '_cross_segment_dedupe',
+                        lambda existing, new_segment: new_segment)
+    monkeypatch.setattr(content_agent, '_full_text_dedupe', lambda text: text)
+    monkeypatch.setattr(content_agent, '_strip_repeated_sentences', lambda text, threshold=2: text)
     monkeypatch.setattr(character_tracker, 'call_ollama', lambda **kw: {'characters': []})
     monkeypatch.setattr(summary_compression, 'call_ollama', lambda **kw: {
         'summary': '卷摘要', 'key_events': [], 'character_arcs': {},
@@ -154,7 +183,7 @@ def test_full_writing_chain(client, fake_ai):
     assert toc[0]['chapters'][0]['chapter_id'] == ch_id
     download = client.get(f'/api/novels/{nid}/download')
     assert download.status_code == 200
-    assert '少年抬头' in download.data.decode('utf-8')
+    assert '第1步' in download.data.decode('utf-8')
 
 
 def test_modify_saves_version_and_extracts_foreshadow(client, fake_ai, sample):
@@ -237,19 +266,19 @@ def test_content_survives_postprocess_failure_without_raw_error(client, fake_ai,
 
 
 def test_content_target_length_and_style_check(client, fake_ai, monkeypatch, sample):
-    """全章应控制在约 2500 字，并返回 AI 腔检测结果。"""
+    """全章应控制在约 2700 字，并返回 AI 腔检测结果。"""
     from agents import content_agent
 
     monkeypatch.setattr(
         content_agent, '_call_raw',
-        lambda prompt, model, timeout=300, use_remote=False: '然而他抬起头。' + '雨声渐急。' * 200)
+        lambda prompt, model, timeout=300, use_remote=False: '然而他抬起头。' + _long_text(2600, offset=200))
 
     body = _payload(client.post(
         f'/api/chapters/{sample["chapter2_id"]}/generate-content', json={'model': 'fake'}))
     assert body['code'] == 200
 
     data = body['data']
-    assert data['target_chars'] == 2500
+    assert data['target_chars'] == 2700
     assert 2000 <= data['word_count'] <= 4500, data['word_count']
     assert data['segments'] <= 4
 
@@ -317,10 +346,10 @@ def test_content_fill_gap_when_model_refuses(client, fake_ai, monkeypatch, sampl
     def staged(prompt, model, timeout=300, use_remote=False):
         calls['n'] += 1
         if calls['n'] == 1:
-            return '夜雨落在车顶。' * 134          # 约 1608 字
+            return _long_text(1608)                # 约 1608 字
         if calls['n'] == 2:
             return '他停下。'                       # 过短，触发补写
-        return '新场景里，广播再次响起。' * 100     # 约 1200 字
+        return _long_text(2400, offset=300)         # 约 2400 字新场景
 
     monkeypatch.setattr(content_agent, '_call_raw', staged)
 
@@ -415,14 +444,37 @@ def test_batch_chapter_outlines_require_confirmation_and_protect_content(client,
 
     planned = [{
         'chapter_number': i,
-        'title': f'第{i}章 路线节点',
-        'core_event': f'第{i}章只推进旧楼事件的一个阶段',
+        'title': title,
+        'core_event': event,
         'characters_involved': ['张涵'],
-        'key_dialogue_or_action': f'张涵核对第{i}条规则',
+        'key_dialogue_or_action': f'张涵在第{i}处现场留下标记',
         'emotional_tone': '逐步紧张',
-        'cliffhanger': f'第{i}扇门后传来敲击声',
+        'cliffhanger': f'第{i}个标记第二天消失了',
         'estimated_words': 3000,
-    } for i in range(1, 16)]
+    } for i, (title, event) in enumerate(zip(
+        [
+            '铜钥匙', '雨夜的敲门声', '空置的403', '录音带里的呼吸', '墙上的十道划痕',
+            '对门的空床', '停摆的挂钟', '剪断的线头', '邻栋的灯', '撑黑伞的女人',
+            '第七级台阶', '封死的窗', '地下室的空鞋', '电梯里的人数', '无人回头的夜',
+        ],
+        [
+            '张涵在配电箱里找到一把铜钥匙，钥匙柄上刻着401。',
+            '深夜有人敲403的门，猫眼里空无一人，门缝下塞进一张湿透的车票。',
+            '张涵打开空置的403，家具齐全却没有一丝灰尘。',
+            '旧录音带里出现第二个呼吸声，节奏比张涵慢半拍。',
+            '墙皮剥落后露出指甲抠出的划痕，正好十道。',
+            '对门房间摆着一张空床，床单上留着人形压痕。',
+            '挂钟停在三点十七分，张涵手上的表却照常走动。',
+            '生锈的配电箱里所有线头都被剪断，楼里却一直有电。',
+            '邻栋整层没有一盏灯，唯独顶层窗户彻夜亮着。',
+            '雨夜来了个撑黑伞的女人，挨家敲门报出自己的名字。',
+            '张涵数第七级台阶时，脚下忽然多出半级。',
+            '走廊尽头的窗户被木板封死，木板内侧有人写过字。',
+            '地下室的霉味里混着消毒水，地上摆着一排空鞋。',
+            '电梯每到四层就会报出一个不存在的人数。',
+            '楼里所有住户同时出门，没人回头看张涵一眼。',
+        ],
+    ), start=1)]
     prompts = []
 
     def fake_batch(**kwargs):
@@ -466,7 +518,7 @@ def test_batch_chapter_outlines_require_confirmation_and_protect_content(client,
     assert overwritten['data']['updated_count'] == 14
     assert overwritten['data']['skipped_count'] == 1
     assert Chapter.query.get(sample['chapter1_id']).outline == '章纲1'
-    assert '第2章只推进旧楼事件的一个阶段' in Chapter.query.get(sample['chapter2_id']).outline
+    assert '猫眼里空无一人' in Chapter.query.get(sample['chapter2_id']).outline
 
 
 def test_pipeline_runs_to_completion(client, fake_ai, monkeypatch, sample):
@@ -476,14 +528,14 @@ def test_pipeline_runs_to_completion(client, fake_ai, monkeypatch, sample):
 
     called = {'chapter_outline': 0, 'content': 0, 'summary': 0}
 
-    def fake_volume_outline(novel_id, volume_number, model):
+    def fake_volume_outline(novel_id, volume_number, model, use_remote=False):
         vol = Volume(novel_id=novel_id, volume_number=volume_number,
                      title='流水线卷', summary='卷摘要')
         db.session.add(vol)
         db.session.commit()
         return {'start_chapter': 1, 'end_chapter': 2, 'title': '流水线卷'}
 
-    def fake_chapter_outline(volume_id, chapter_number, model):
+    def fake_chapter_outline(volume_id, chapter_number, model, use_remote=False):
         from models.novel import Chapter
         called['chapter_outline'] += 1
         ch = Chapter.query.filter_by(volume_id=volume_id,
@@ -496,7 +548,7 @@ def test_pipeline_runs_to_completion(client, fake_ai, monkeypatch, sample):
         db.session.commit()
         return {'core_event': f'第{chapter_number}章事件'}
 
-    def fake_content(chapter_id, model):
+    def fake_content(chapter_id, model, use_remote=False):
         from models.novel import Chapter
         called['content'] += 1
         ch = Chapter.query.get(chapter_id)
@@ -505,7 +557,7 @@ def test_pipeline_runs_to_completion(client, fake_ai, monkeypatch, sample):
         db.session.commit()
         return {'content': ch.content}
 
-    def fake_summary(chapter_id, model):
+    def fake_summary(chapter_id, model, use_remote=False):
         from models.novel import Chapter
         called['summary'] += 1
         ch = Chapter.query.get(chapter_id)
@@ -518,7 +570,7 @@ def test_pipeline_runs_to_completion(client, fake_ai, monkeypatch, sample):
     monkeypatch.setattr(pipeline_service, 'generate_content', fake_content)
     monkeypatch.setattr(pipeline_service, 'generate_summary', fake_summary)
     monkeypatch.setattr(pipeline_service, 'generate_volume_summary',
-                        lambda volume_id, model: None)
+                        lambda volume_id, model, use_remote=False: None)
 
     nid = sample['novel_id']
     body = _payload(client.post('/api/pipeline/pipelines/start-volume', json={
@@ -550,14 +602,14 @@ def test_pipeline_pause_and_resume(client, fake_ai, monkeypatch, sample):
     from services import pipeline_service
     from models.novel import Volume
 
-    def fake_volume_outline(novel_id, volume_number, model):
+    def fake_volume_outline(novel_id, volume_number, model, use_remote=False):
         vol = Volume(novel_id=novel_id, volume_number=volume_number,
                      title='暂停卷', summary='卷摘要')
         db.session.add(vol)
         db.session.commit()
         return {'start_chapter': 1, 'end_chapter': 1, 'title': '暂停卷'}
 
-    def fake_chapter_outline(volume_id, chapter_number, model):
+    def fake_chapter_outline(volume_id, chapter_number, model, use_remote=False):
         from models.novel import Chapter
         ch = Chapter.query.filter_by(volume_id=volume_id,
                                     chapter_number=chapter_number).first()
@@ -568,7 +620,7 @@ def test_pipeline_pause_and_resume(client, fake_ai, monkeypatch, sample):
             db.session.commit()
         return {'core_event': '事件'}
 
-    def fake_content(chapter_id, model):
+    def fake_content(chapter_id, model, use_remote=False):
         from models.novel import Chapter
         ch = Chapter.query.get(chapter_id)
         ch.content = 'x' * 100
@@ -580,9 +632,9 @@ def test_pipeline_pause_and_resume(client, fake_ai, monkeypatch, sample):
     monkeypatch.setattr(pipeline_service, 'generate_chapter_outline', fake_chapter_outline)
     monkeypatch.setattr(pipeline_service, 'generate_content', fake_content)
     monkeypatch.setattr(pipeline_service, 'generate_summary',
-                        lambda chapter_id, model: {'detailed_summary': 's'})
+                        lambda chapter_id, model, use_remote=False: {'detailed_summary': 's'})
     monkeypatch.setattr(pipeline_service, 'generate_volume_summary',
-                        lambda volume_id, model: None)
+                        lambda volume_id, model, use_remote=False: None)
 
     body = _payload(client.post('/api/pipeline/pipelines/start-volume', json={
         'novel_id': sample['novel_id'], 'volume_number': 3, 'model': 'fake',
@@ -623,3 +675,151 @@ def test_pipeline_pause_state_machine(client, fake_ai, sample):
 
     body = _payload(client.post('/api/pipeline/pipelines/999999/resume'))
     assert body['code'] == 400
+
+
+def test_validate_response_coerces_list_to_string():
+    from services.ai_service import validate_response
+    schema = {
+        'type': 'object',
+        'required': ['emotional_tone'],
+        'properties': {'emotional_tone': {'type': 'string'}},
+    }
+    assert validate_response('{"emotional_tone": ["压抑", "转折"]}', schema) == {
+        'emotional_tone': '压抑、转折'
+    }
+
+
+def test_validate_response_unwraps_array_object():
+    from services.ai_service import validate_response
+    schema = {
+        'type': 'array',
+        'items': {
+            'type': 'object',
+            'required': ['issue_type', 'suggestion'],
+            'properties': {
+                'issue_type': {'type': 'string'},
+                'suggestion': {'type': 'string'},
+            },
+        },
+    }
+    data = validate_response(
+        '{"suggestions": [{"issue_type": "节奏问题", "suggestion": "删掉重复句"}]}',
+        schema,
+    )
+    assert data == [{'issue_type': '节奏问题', 'suggestion': '删掉重复句'}]
+
+
+def test_validate_response_accepts_enum_synonym_and_missing_bool():
+    from services.ai_service import validate_response
+    schema = {
+        'type': 'object',
+        'required': ['has_issues', 'issues'],
+        'properties': {
+            'has_issues': {'type': 'boolean'},
+            'issues': {
+                'type': 'array',
+                'items': {
+                    'type': 'object',
+                    'required': ['severity'],
+                    'properties': {
+                        'severity': {'type': 'string', 'enum': ['critical', 'warning', 'note']},
+                    },
+                },
+            },
+        },
+    }
+    data = validate_response('{"issues": [{"severity": "严重"}]}', schema)
+    assert data == {'has_issues': False, 'issues': [{'severity': 'critical'}]}
+
+
+def test_validate_response_repairs_truncated_json():
+    from services.ai_service import validate_response
+    schema = {
+        'type': 'array',
+        'items': {
+            'type': 'object',
+            'required': ['issue_type', 'location', 'suggestion'],
+            'properties': {
+                'issue_type': {'type': 'string'},
+                'location': {'type': 'string'},
+                'suggestion': {'type': 'string'},
+            },
+        },
+    }
+    raw = '```json\n[{"issue_type": "节奏问题", "location": "第三段", "suggestion": "删掉重复句"'
+    assert validate_response(raw, schema) == [{
+        'issue_type': '节奏问题',
+        'location': '第三段',
+        'suggestion': '删掉重复句',
+    }]
+
+
+def test_validate_response_partial_fill_only_for_remote():
+    """远程单次计费不重试：漏掉卷号/卷名时应保留主体内容，空壳输出仍要拒绝。"""
+    from agents.schemas import VOLUME_OUTLINE_SCHEMA
+    from services.ai_service import validate_response
+
+    raw = json.dumps({
+        'core_conflict': '宗门利益与外门弟子的生存冲突贯穿整卷。',
+        'main_enemy': '外门大师兄',
+        'key_events': ['测灵大典', '入门试炼'],
+        'start_chapter': 1,
+        'end_chapter': 12,
+        'protagonist_change': '从杂役弟子成为内门记名弟子',
+        'cliffhanger': '大师兄盯上了主角的玉佩',
+    }, ensure_ascii=False)
+
+    assert validate_response(raw, VOLUME_OUTLINE_SCHEMA) is None
+
+    data = validate_response(raw, VOLUME_OUTLINE_SCHEMA, allow_partial=True)
+    assert data['title'] == ''
+    assert data['volume_number'] == 0
+    assert data['core_conflict'] == '宗门利益与外门弟子的生存冲突贯穿整卷。'
+
+    empty = validate_response('{}', VOLUME_OUTLINE_SCHEMA, allow_partial=True)
+    assert empty is None
+
+
+def test_validate_response_drops_incomplete_remote_array_items():
+    """远程伏笔提取：模型直接返回数组且个别条目缺 description，丢弃该条后保留其余。"""
+    from agents.foreshadow_agent import FORESHADOW_SCHEMA
+    from services.ai_service import validate_response
+
+    raw = json.dumps([
+        {'description': '玉佩上的家纹与老者袖口一致', 'importance': 'critical'},
+        {'importance': 'normal'},
+    ], ensure_ascii=False)
+
+    assert validate_response(raw, FORESHADOW_SCHEMA) is None
+    data = validate_response(raw, FORESHADOW_SCHEMA, allow_partial=True)
+    assert data == {'foreshadowings': [
+        {'description': '玉佩上的家纹与老者袖口一致', 'importance': 'critical'},
+    ]}
+    assert validate_response('[{"importance": "normal"}]',
+                             FORESHADOW_SCHEMA, allow_partial=True) is None
+
+
+def test_validate_response_maps_single_spare_array_to_required_field():
+    """远程角色提取：模型把数组放进别的字段名时，映射到必填数组字段而不是清空。"""
+    from services.ai_service import validate_response
+    from services.character_tracker import CHARACTER_EXTRACT_SCHEMA
+
+    raw = json.dumps({'character_states': [{'name': '林远'}]}, ensure_ascii=False)
+    data = validate_response(raw, CHARACTER_EXTRACT_SCHEMA)
+    assert data['characters'] == [{'name': '林远'}]
+
+
+def test_locate_anchor_ignores_whitespace():
+    from services.consistency_checker import _locate_anchor
+    content = '他停下脚步，低声说：我们得走了。'
+    assert _locate_anchor('他停下脚步， 低声说：我们得走了。', content) == content
+
+
+def test_splice_partial_keeps_surrounding_text():
+    from services.consistency_checker import _splice_partial
+    content = '开头段落内容。' + '中间这段原文有很多细节需要保留。' + '结尾段落内容。'
+    partial = '中间这段原文有很多更具体的细节需要保留。'
+    spliced = _splice_partial(content, partial)
+    assert spliced and partial in spliced
+    assert spliced.startswith('开头段落内容。')
+    assert spliced.endswith('结尾段落内容。')

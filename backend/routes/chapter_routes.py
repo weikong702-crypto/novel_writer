@@ -6,7 +6,7 @@ from models import Chapter, Volume, Novel
 from config import db
 from utils.response import success, error
 from agents.chapter_agent import generate_chapter_outline, generate_batch_chapter_outlines
-from services.ai_service import AIServiceError, call_ollama, make_stream_response
+from services.ai_service import AIServiceError, call_ollama, make_stream_response, friendly_ai_error
 from . import chapter_bp
 from agents import generate_summary, safe_delete_chapter, analyze_change_impact, modify_chapter
 from utils.version_manager import restore_from_version, save_version
@@ -15,7 +15,7 @@ from agents import generate_content, iter_generate_content
 from agents.short_content_agent import generate_short_content, iter_generate_short_content
 from models.novel import ChapterVersion, MajorEvent, ReadingProgress
 from services.consistency_checker import check_chapter_consistency, apply_consistency_fix
-from services.style_checker import check_ai_flavor, fix_ai_flavor
+from services.style_checker import check_ai_flavor, fix_ai_flavor, analyze_ai_flavor
 from services.skill_service import record_feedback, get_section
 from services.story_context import build_story_context
 from utils.locks import try_chapter_lock, release_chapter_lock
@@ -513,7 +513,8 @@ def ai_suggestions(chapter_id):
             })
         return success(cleaned)
     except AIServiceError as e:
-        return error(f'AI分析失败: {str(e)}')
+        logger.warning(f'AI 修改建议生成失败: {e}')
+        return error(f'AI分析失败: {friendly_ai_error(e)}')
 
 
 @chapter_bp.route('/<int:chapter_id>/apply-suggestions', methods=['POST'])
@@ -562,9 +563,13 @@ def apply_suggestions(chapter_id):
         result = call_ollama(
             prompt=prompt, model=model, temperature=0, max_retries=2,
             timeout=400, use_remote=use_remote, json_mode=False,
+            remote_max_tokens=4000,
         )
         new_content = result.strip() if isinstance(result, str) else str(result).strip()
-        if len(new_content) < 200 or len(new_content) > len(chapter.content) * 2:
+        if len(chapter.content) >= 400 and len(new_content) < len(chapter.content) * 0.5:
+            from services.consistency_checker import _splice_partial
+            new_content = _splice_partial(chapter.content, new_content) or new_content
+        if len(new_content) < min(200, len(chapter.content)) or len(new_content) > len(chapter.content) * 2:
             return error('AI 返回内容异常，修改已拒绝')
         return success({
             "new_content": new_content,
@@ -573,10 +578,10 @@ def apply_suggestions(chapter_id):
         }, '建议修改已生成，请确认后保存')
     except AIServiceError as e:
         logger.error(f"应用修改建议失败: {e}")
-        return error(f"AI 修改失败: {str(e)}")
+        return error(f"AI 修改失败: {friendly_ai_error(e)}")
     except Exception as e:
         logger.error(f"应用修改建议异常: {e}")
-        return error(f"应用建议失败: {str(e)}")
+        return error(f"应用建议失败: {friendly_ai_error(e)}")
 
 # AI检查指定章节一致性
 @chapter_bp.route('/<int:chapter_id>/check-consistency', methods=['POST'])
@@ -650,16 +655,22 @@ def consistency_fix_all(chapter_id):
         result = call_ollama(
             prompt=batch_prompt, model=model, temperature=0, max_retries=2,
             timeout=600, use_remote=use_remote, json_mode=False,
+            remote_max_tokens=4000,
         )
         new_content = result.strip() if isinstance(result, str) else str(result).strip()
         if len(new_content) < len(chapter.content) * 0.7:
-            return error('AI 只返回了局部片段，未覆盖完整正文，修复已拒绝，请重试')
+            from services.consistency_checker import _splice_partial
+            spliced = _splice_partial(chapter.content, new_content)
+            if spliced:
+                new_content = spliced
+            else:
+                return error('AI 只返回了局部片段且无法定位回原文，修复已拒绝，请重试')
         if len(new_content) > len(chapter.content) * 2:
             return error('AI 返回内容异常，修复已拒绝')
         return success({"new_content": new_content, "chapter_id": chapter_id, "fixed_count": len(issues[:8])}, '批量修复已生成，请确认后保存')
     except Exception as e:
         logger.error(f"批量一致性修复失败: {e}")
-        return error(f"批量修复失败: {str(e)}")
+        return error(f"批量修复失败: {friendly_ai_error(e)}")
 
 # 获取指定小说重大事件列表（分页）
 @chapter_bp.route('/novels/<int:novel_id>/major-events', methods=['GET'])
@@ -1076,6 +1087,26 @@ def ai_flavor_check(chapter_id):
     return success(check_ai_flavor(chapter.content or ''))
 
 
+@chapter_bp.route('/<int:chapter_id>/ai-flavor/analyze', methods=['POST'])
+def ai_flavor_analyze(chapter_id):
+    """模型辅助诊断：找出最像 AI 写的句子，给出原因和改写示范。"""
+    data = request.get_json(silent=True) or {}
+    model = data.get('model')
+    if not model:
+        return error('必须指定模型名称')
+    chapter = Chapter.query.get(chapter_id)
+    if not chapter:
+        return error('章节不存在')
+    try:
+        result = analyze_ai_flavor(chapter, model, use_remote=data.get('use_remote', False))
+        return success(result, 'AI 深度分析完成')
+    except ValueError as e:
+        return error(str(e))
+    except AIServiceError as e:
+        logger.warning(f'AI 味深度分析失败: {e}')
+        return error(f'AI 深度分析失败: {friendly_ai_error(e)}')
+
+
 @chapter_bp.route('/<int:chapter_id>/ai-flavor/fix', methods=['POST'])
 def ai_flavor_fix(chapter_id):
     """一键去 AI 味：段落级定点重写并直接保存（保存前写入版本历史）。"""
@@ -1090,7 +1121,8 @@ def ai_flavor_fix(chapter_id):
     if len((chapter.content or '').strip()) < 120:
         return error('正文太短，无法检测 AI 味')
 
-    if not try_chapter_lock(chapter_id):
+    acquired, _lock = try_chapter_lock(chapter_id, timeout=3)
+    if not acquired:
         return error('本章正在生成中，请稍后再试')
 
     try:
@@ -1118,6 +1150,7 @@ def ai_flavor_fix(chapter_id):
             f"已改写 {result['rewritten']} 段，AI 味评分 {result['before']['score']} → {result['after']['score']}"
         )
     except AIServiceError as e:
-        return error(str(e))
+        logger.warning(f'一键去 AI 味失败: {e}')
+        return error(friendly_ai_error(e))
     finally:
         release_chapter_lock(chapter_id)

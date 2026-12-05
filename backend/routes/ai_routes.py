@@ -1,6 +1,7 @@
 
 from utils.helpers import test_model, get_ollama_list
-from flask import request, jsonify, abort
+from flask import request, jsonify, abort, current_app
+import requests
 from utils.response import success, error
 from routes import ai_bp
 from services.ai_service import call_ollama, AIServiceError, validate_response, stream_ollama, make_stream_response
@@ -36,6 +37,25 @@ def test_selected_model():
     else:
         return error(ms)
     
+
+@ai_bp.route('/unload', methods=['POST'])
+def unload_models():
+    """立即把本地模型从显存卸载，风扇/温度可马上降下来。"""
+    base_url = current_app.config.get('OLLAMA_BASE_URL', 'http://127.0.0.1:11434')
+    models = get_ollama_list()
+    unloaded = []
+    try:
+        for name in models:
+            requests.post(
+                f"{base_url.rstrip('/')}/api/generate",
+                json={'model': name, 'keep_alive': 0},
+                timeout=20,
+            )
+            unloaded.append(name)
+    except requests.exceptions.RequestException as e:
+        return error(f'卸载失败，请确认 Ollama 正在运行: {e}')
+    return success({'unloaded': unloaded}, '已释放显存')
+
 
 @ai_bp.route('/generate', methods=['POST'])
 def ai_generate():

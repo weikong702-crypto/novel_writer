@@ -136,8 +136,7 @@ def iter_generate_short_content(chapter_id: int, model: str, use_remote: bool = 
                 yield {'type': 'token', 'token': piece}
             return _clean_segment(partial['text'])
         result = call_ollama(
-            prompt=prompt, model=model, temperature=0, top_p=0.95, top_k=40,
-            repeat_penalty=1.2, presence_penalty=0.4, frequency_penalty=0.4, max_retries=2,
+            prompt=prompt, model=model, temperature=0, max_retries=2,
             timeout=1800, extra_options={'num_predict': SHORT_SEGMENT_NUM_PREDICT},
             remote_max_tokens=SHORT_SEGMENT_NUM_PREDICT,
             use_remote=use_remote, json_mode=False,

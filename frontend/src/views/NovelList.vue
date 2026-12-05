@@ -34,6 +34,7 @@
                         <template v-else>
                             <span>{{ novel.volume_count }} 卷</span>
                             <span>{{ novel.chapter_count }} 章</span>
+                            <span v-if="novel.target_words">目标约 {{ Math.round(novel.target_words / 10000) }} 万字</span>
                         </template>
                         <span>创建于 {{ formatDate(novel.created_at) }}</span>
                     </div>
@@ -74,6 +75,11 @@
                     <el-input-number v-model="createForm.target_words" :min="3000" :max="20000" :step="1000"
                         style="width: 200px" />
                     <span class="form-hint">建议 1.5 万字左右，系统按 3–4 段连贯生成完整短篇</span>
+                </el-form-item>
+                <el-form-item v-if="createForm.writing_mode === 'long'" label="全书目标字数">
+                    <el-input-number v-model="createForm.target_words" :min="100000" :max="3000000"
+                        :step="100000" step-strictly style="width: 200px" />
+                    <span class="form-hint">默认约 100 万字，决定分卷数与总章数（单章约 2700 字）</span>
                 </el-form-item>
                 <el-form-item label="主题材">
                     <el-select v-model="createForm.genre" filterable allow-create default-first-option
@@ -128,7 +134,16 @@ const showCreateDialog = ref(false)
 const creating = ref(false)
 const createForm = ref({
     title: '', setting: '', genre: '', sub_genres: [], custom_tags: [],
-    writing_mode: 'long', target_words: 6000
+    writing_mode: 'long', target_words: 1000000
+})
+// 长篇目标字数默认约 100 万，短篇默认 6000；切换模式时给出对应默认值
+watch(() => createForm.value.writing_mode, (mode) => {
+    const words = createForm.value.target_words
+    if (mode === 'short' && (!words || words > 20000)) {
+        createForm.value.target_words = 6000
+    } else if (mode === 'long' && (!words || words < 100000)) {
+        createForm.value.target_words = 1000000
+    }
 })
 const genreLibrary = ref([])
 const subGenreOptions = computed(() => genreLibrary.value.filter((g) => g.key !== createForm.value.genre))
@@ -200,13 +215,13 @@ async function handleCreate() {
             sub_genres: createForm.value.sub_genres || [],
             custom_tags: createForm.value.custom_tags || [],
             writing_mode: createForm.value.writing_mode,
-            target_words: createForm.value.writing_mode === 'short' ? createForm.value.target_words : null
+            target_words: createForm.value.target_words
         })
         ElMessage.success('创建成功')
         showCreateDialog.value = false
         createForm.value = {
             title: '', setting: '', genre: '', sub_genres: [], custom_tags: [],
-            writing_mode: 'long', target_words: 6000
+            writing_mode: 'long', target_words: 1000000
         }
         router.push(`/novels/${result.id}`)
     } catch (e) {

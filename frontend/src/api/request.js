@@ -75,14 +75,31 @@ export async function downloadFile(path, filename, params = {}) {
         }
     }
 
+    // 优先使用后端 Content-Disposition 里的文件名（含中文小说名），
+    // 否则浏览器会用前端兜底名，导致下载下来是 novel_36.txt 这种。
+    const serverName = filenameFromDisposition(res.headers['content-disposition'])
     const url = URL.createObjectURL(res.data)
     const a = document.createElement('a')
     a.href = url
-    a.download = filename
+    a.download = serverName || filename
     document.body.appendChild(a)
     a.click()
     document.body.removeChild(a)
     URL.revokeObjectURL(url)
+}
+
+function filenameFromDisposition(disposition) {
+    if (!disposition) return ''
+    const encoded = /filename\*=UTF-8''([^;]+)/i.exec(disposition)
+    if (encoded) {
+        try {
+            return decodeURIComponent(encoded[1].trim())
+        } catch (e) {
+            return ''
+        }
+    }
+    const plain = /filename="?([^";]+)"?/i.exec(disposition)
+    return plain ? plain[1].trim() : ''
 }
 
 export default instance

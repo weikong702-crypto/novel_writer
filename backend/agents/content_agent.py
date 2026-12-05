@@ -2,6 +2,8 @@ import re
 
 import time
 
+from functools import lru_cache
+
 from services.ai_service import call_ollama, AIServiceError, iter_ollama_text
 
 from models import Chapter, Volume, Novel
@@ -14,7 +16,7 @@ from loguru import logger
 
 from services.character_tracker import extract_and_update_characters
 
-from services.summary_compression import extract_major_events
+from services.summary_compression import extract_major_events, refresh_volume_summary_if_complete
 
 from services.skill_service import get_section, record_feedback
 
@@ -24,11 +26,11 @@ from services.cast_service import build_cast_rules
 
 # 全章目标字数（按中文字符计）
 
-TARGET_CHARS = 2500
+TARGET_CHARS = 2700
 
-TARGET_MIN = 2200
+TARGET_MIN = 2500
 
-TARGET_MAX = 3200
+TARGET_MAX = 3400
 
 # 续写时允许的最小有效片段（低于此值视为模型提前收尾）
 
@@ -37,6 +39,10 @@ MIN_SEGMENT_LEN = 300
 # 模型调用硬上限（含首段与补写），防止无限续写
 
 MAX_CALLS = 8
+
+# 主循环因重复被丢弃而提前结束时，允许额外补写新场景的次数。
+
+MAX_TOPUP_CALLS = 4
 
 # 单次生成片段的最大 token 数（约 4000-5000 字，避免一次写满导致分段逻辑失效）
 
@@ -66,7 +72,7 @@ FIRST_SEGMENT_PROMPT = """你是一位长期连载的男频小说作者，正在
 
 【写作要求】
 
-1. 本段写 1800-2400 字，全章目标约 {target_chars} 字。
+1. 本段写 2000-2600 字，全章目标约 {target_chars} 字。
 
 2. 开场直接进入场景或动作，不复述上一章，不交代背景设定。
 
@@ -234,25 +240,17 @@ def _call_raw(prompt: str, model: str, use_remote: bool = False, timeout: int = 
 
     if use_remote:
 
+        # 远程调用不接受采样参数（统一由服务层固定），只传输出长度。
+        # 不传 remote_max_tokens 时会被配置里的 max_tokens 截断，章节会明显偏短。
         result = call_ollama(
 
             prompt=prompt,
 
             temperature=0,
 
-            top_p=0.95,
-
-            top_k=40,
-
-            repeat_penalty=1.2,
-
-            presence_penalty=0.4,
-
-            frequency_penalty=0.4,
-
             timeout=timeout,
 
-            extra_options={"num_predict": SEGMENT_NUM_PREDICT},
+            remote_max_tokens=SEGMENT_NUM_PREDICT,
 
             use_remote=True,
 
@@ -434,9 +432,22 @@ def _fingerprint_para(para: str, window: int = 60) -> str:
 
     return _normalize_for_overlap(para)[:window]
 
+@lru_cache(maxsize=256)
+def _shingles(text: str, size: int = 12) -> set:
+
+    """字符级 n-gram 集合，用于抓长句照抄与近义改写。"""
+
+    normalized = _normalize_for_overlap(text)
+
+    if len(normalized) < size:
+
+        return set()
+
+    return {normalized[i:i + size] for i in range(len(normalized) - size + 1)}
+
 def _para_similarity_ok(new_para: str, existing_para: str) -> bool:
 
-    """快速判断两段是否近义重复：先用指纹比对，再用句子 Jaccard。"""
+    """快速判断两段是否近义重复：指纹 → 长片段照抄 → 句子 Jaccard。"""
 
     fp_new = _fingerprint_para(new_para)
 
@@ -445,6 +456,15 @@ def _para_similarity_ok(new_para: str, existing_para: str) -> bool:
     if fp_new and fp_exist and (fp_new == fp_exist or fp_new[:40] == fp_exist[:40]):
 
         return True
+
+    if min(len(new_para), len(existing_para)) >= 24:
+
+        shared = _shingles(new_para) & _shingles(existing_para)
+
+        # 共享 4 个以上 12 字片段，说明有大段文字被照抄/轻微改写
+        if len(shared) >= 4:
+
+            return True
 
     sim = _jaccard_sentence_sim(new_para, existing_para)
 
@@ -536,15 +556,15 @@ def _strip_repeated_sentences(text: str, threshold: int = 2) -> str:
 
             deduped.append(s)
 
-        result.append(''.join(deduped) if deduped else line)
+        result.append(''.join(deduped))
 
     final = '\n'.join(result)
 
-    if len(final) < max(500, len(text) * 0.5):
-
-        logger.warning(f"  去重后片段过短 ({len(final)} vs 原文 {len(text)})，保留原文")
-
+    if not final.strip():
         return text
+
+    if len(final) < max(500, len(text) * 0.5):
+        logger.warning(f"  句级去重后明显变短 ({len(final)} vs 原文 {len(text)})，丢弃重复句")
 
     return final
 
@@ -608,16 +628,14 @@ def _cross_segment_dedupe(existing: list, new_segment: str) -> str:
 
     result = '\n\n'.join(kept_paras)
 
-    if len(result) < max(300, len(new_segment) * 0.4):
-
-        logger.warning(f"  跨段去重后片段过短 ({len(result)} vs 原文 {len(new_segment)})，保留原文")
-
+    if not result.strip():
+        logger.warning("  跨段去重后无可用内容，保留原文")
         return new_segment
 
     return result
 
 def _load_previous_chapter_texts(novel_id: int, volume_id: int, chapter_number: int,
-                                 limit: int = 2) -> list:
+                                 limit: int = 4) -> list:
 
     """取前面若干章已写正文，用于跨章去重与「禁止复用」约束。"""
 
@@ -652,7 +670,7 @@ def _load_previous_chapter_texts(novel_id: int, volume_id: int, chapter_number: 
     return texts
 
 
-def _build_no_repeat_block(previous_texts: list, max_items: int = 12) -> str:
+def _build_no_repeat_block(previous_texts: list, max_items: int = 18) -> str:
 
     """把上一章已写段落的开头列成硬性禁用清单，直接告诉模型不要复写。"""
 
@@ -661,15 +679,19 @@ def _build_no_repeat_block(previous_texts: list, max_items: int = 12) -> str:
 
     items = []
 
-    prev = previous_texts[0]
+    for prev in previous_texts:
 
-    for para in re.split(r'\n+', prev):
-        para = para.strip()
+        for para in re.split(r'\n+', prev):
 
-        if len(para) < 20:
-            continue
+            para = para.strip()
 
-        items.append(para[:24] + '……')
+            if len(para) < 20:
+                continue
+
+            items.append(para[:24] + '……')
+
+            if len(items) >= max_items:
+                break
 
         if len(items) >= max_items:
             break
@@ -678,7 +700,7 @@ def _build_no_repeat_block(previous_texts: list, max_items: int = 12) -> str:
         return ''
 
     lines = [
-        '【上一章已经写过的段落开头（本章严禁复写、严禁重演这些场景与对话）】',
+        '【前面章节已经写过的段落开头（本章严禁复写、严禁重演这些场景与对话）】',
     ]
 
     lines.extend(f'- {item}' for item in items)
@@ -686,6 +708,118 @@ def _build_no_repeat_block(previous_texts: list, max_items: int = 12) -> str:
     lines.append('本章只能从章纲指定的新场景开始，若章纲要求同一地点，也必须写全新的动作与对话。')
 
     return '\n'.join(lines)
+
+
+def _opening_head(text, n=12):
+    """取正文开头第一段归一化后的前 n 字，用于跨章开头相似度比较。"""
+    if not text:
+        return ''
+    paragraphs = [p for p in re.split(r'\n+', text.strip()) if p.strip()]
+    first = paragraphs[0] if paragraphs else ''
+    return _normalize_for_overlap(first)[:n]
+
+
+_NEG_OPENING_RE = re.compile(r'^([\u4e00-\u9fff]{1,4})没有?')
+
+
+def _neg_opening_stem(text):
+    """提取开头的「主角名+没(有)」否定模板骨架，如『林默没等…』→『林默没』。
+
+    用于抓『同一主角反复用「X 没/没有 + 动词」起手』的模板化开头
+    （这类开头前 6 字往往不同，纯前缀比对抓不到）。
+    """
+    m = _NEG_OPENING_RE.match(_opening_head(text, 12))
+    return m.group(1) + '没' if m else None
+
+
+def _opening_too_similar(new_text, previous_texts):
+    """新章开头若与前面任一章开头近似，判为模板化开头。
+
+    近似判定：前 6 字相同 / 位置高度重合 / 共用「主角名+没」否定句式骨架。
+    """
+    head = _opening_head(new_text, 12)
+    if len(head) < 6:
+        return False
+    new_stem = _neg_opening_stem(new_text)
+    for prev in previous_texts:
+        prev_head = _opening_head(prev, 12)
+        if len(prev_head) < 6:
+            continue
+        if head[:6] == prev_head[:6]:
+            return True
+        common = sum(1 for i in range(min(len(head), len(prev_head)))
+                     if head[i] == prev_head[i])
+        if common >= min(len(head), len(prev_head)) - 2 and common >= 6:
+            return True
+        if new_stem and new_stem == _neg_opening_stem(prev):
+            return True
+    return False
+
+
+_COUNTDOWN_HOOK_RE = re.compile(
+    r'(分钟|秒|小时|点前|点钟|倒计时|指针|刻度|'
+    r'第[一二三四五六七八九十百\d]+[声次步]|[一二三四五六七八九十百\d]+[声次步]|'
+    r'剩下\s*\d|还剩\s*\d|\d+\s*(声|次|步|下))')
+
+
+def _is_countdown_hook(text):
+    return bool(text and _COUNTDOWN_HOOK_RE.search(text))
+
+
+def _load_recent_cliffhangers(novel_id, volume_id, chapter_number, limit=3):
+    """取前面若干章的章末钩子，用于约束本章钩子的多样性。"""
+    hooks = []
+    volume = Volume.query.get(volume_id)
+    if not volume:
+        return hooks
+    prev = Chapter.query.filter(
+        Chapter.volume_id == volume_id,
+        Chapter.chapter_number < chapter_number,
+    ).order_by(Chapter.chapter_number.desc()).limit(limit).all()
+    for ch in prev:
+        h = (ch.cliffhanger or '').strip()
+        if h:
+            hooks.append(h)
+    if len(hooks) < limit:
+        prev_volume = Volume.query.filter(
+            Volume.novel_id == novel_id,
+            Volume.volume_number < volume.volume_number,
+        ).order_by(Volume.volume_number.desc()).first()
+        if prev_volume:
+            extra = Chapter.query.filter_by(volume_id=prev_volume.id)\
+                .order_by(Chapter.chapter_number.desc()).limit(limit - len(hooks)).all()
+            for ch in extra:
+                h = (ch.cliffhanger or '').strip()
+                if h:
+                    hooks.append(h)
+    return hooks
+
+
+def _condense_if_overcap(content, model, use_remote=False):
+    """正文显著超过 TARGET_MAX 时压缩一次到目标区间；失败则保留原文，绝不损坏正文。"""
+    if len(content) <= int(TARGET_MAX * 1.08):
+        return content, False
+    prompt = (
+        f"请把下面这章小说正文压缩到约 {TARGET_CHARS} 字（允许 {TARGET_MIN} 到 {TARGET_MAX} 字）。\n"
+        "要求：只收紧冗余语句、合并重复描写，不得删除任何情节、人物动作、对话信息和章末悬念；"
+        "开头与结尾的钩子必须原样保留。直接输出压缩后的完整正文，不要解释、不要标题。\n\n"
+        f"【原文】\n{content}\n"
+    )
+    budget = max(2048, int(TARGET_CHARS * 1.6))
+    try:
+        raw = call_ollama(
+            prompt=prompt, model=model, temperature=0, json_mode=False,
+            use_remote=use_remote, max_retries=1,
+            remote_max_tokens=budget, extra_options={"num_predict": budget},
+        )
+        new_text = (raw if isinstance(raw, str) else str(raw)).strip()
+        if new_text and TARGET_MIN <= len(new_text) < len(content):
+            logger.info(f"  超长正文已压缩 {len(content)} -> {len(new_text)} 字")
+            return new_text, True
+        logger.warning(f"  压缩结果不可用（{len(new_text) if new_text else 0} 字），保留原文")
+    except Exception as e:
+        logger.warning(f"  超长压缩失败（保留原文）: {e}")
+    return content, False
 
 
 def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0.55):
@@ -747,10 +881,8 @@ def _cross_chapter_dedupe(text: str, previous_texts: list, keep_ratio: float = 0
 
     ratio = dropped / total
 
-    if len(result) < len(text) * keep_ratio:
-        # 裁得太狠，说明整段都在复写旧内容，交给调用方重写而不是直接留残缺文本
-        return text, ratio, dropped_heads
-
+    # 不再用"裁得太狠就保留原文"兜底：保留原文会把整段重复原样存进正文。
+    # 重复度过高的片段由调用方丢弃并重写（ratio >= 0.5 时不采用返回文本）。
     return result, ratio, dropped_heads
 
 
@@ -796,11 +928,11 @@ def _full_text_dedupe(text: str) -> str:
 
     final = '\n\n'.join(kept)
 
-    if len(final) < max(500, len(text) * 0.5):
-
-        logger.warning(f"  全文去重后过短 ({len(final)} vs 原文 {len(text)})，保留原文")
-
+    if not final.strip():
         return text
+
+    if len(final) < max(500, len(text) * 0.5):
+        logger.warning(f"  全文去重后明显变短 ({len(final)} vs 原文 {len(text)})，丢弃重复段落")
 
     return final
 
@@ -916,10 +1048,25 @@ def _rewrite_ai_style(text: str, model: str, use_remote: bool = False, max_rewri
 
     return '\n'.join(lines), rewritten
 
-def _gen_cliffhanger(content: str, model: str, use_remote: bool = False) -> str:
+def _gen_cliffhanger(content: str, model: str, use_remote: bool = False,
+                     recent_cliffhangers: list = None) -> str:
+    recent = recent_cliffhangers or []
+    recent_block = ''
+    if recent:
+        lines = ['\n【最近几章的章末钩子（本章禁止与之雷同，也禁止连续使用同一种类型）】']
+        lines.extend(f'- {h[:50]}' for h in recent)
+        recent_block = '\n'.join(lines)
+    # 连续两章都用了倒计时/数字型钩子，本章强制换类型
+    recent_countdown = [h for h in recent if _is_countdown_hook(h)]
+    countdown_warn = ''
+    if len(recent_countdown) >= 2:
+        countdown_warn = (
+            '\n\n【类型强制】最近两章已使用倒计时/数字型钩子，'
+            '本章绝对禁止再出现时间、数字、第X声/次、指针、刻度等倒计时表达；'
+            '请改用：突发危险、未完成的动作、新信息揭示、人物反问或场景异变。')
 
-    prompt = f"""
-
+    def build_prompt():
+        return f"""
 请阅读以下小说章节的结尾，生成一个 20-50 字的章末悬念，暗示下一章可能发生的事。
 
 【章节结尾】
@@ -930,35 +1077,33 @@ def _gen_cliffhanger(content: str, model: str, use_remote: bool = False) -> str:
 
 只输出悬念文字本身，不要解释、不要引号、不要前缀。
 
+1. 钩子必须来自本章已写出的具体动作/发现/危险，不得空泛总结。
+2. 优先与最近几章的钩子类型错开：疑问、突发危险、未完成动作、新信息揭示、人物反问、场景异变要轮换使用。
+{recent_block}{countdown_warn}
 """
 
-    try:
-
-        result = call_ollama(
-
-            prompt=prompt,
-
-            model=model,
-
-            temperature=0,
-
-            max_retries=2,
-
-            extra_options={"num_predict": 1024},
-
-            json_mode=False,
-
-            use_remote=use_remote
-
-        )
-
-        text = result if isinstance(result, str) else result.get("response", "")
-
-        return text.strip()[:100]
-
-    except Exception:
-
-        return content[-80:].split("\n")[-1] if content else ""
+    fallback = content[-80:].split("\n")[-1] if content else ""
+    for attempt in range(3):
+        try:
+            result = call_ollama(
+                prompt=build_prompt(),
+                model=model,
+                temperature=0,
+                max_retries=2,
+                extra_options={"num_predict": 1024},
+                json_mode=False,
+                use_remote=use_remote,
+            )
+            text = (result if isinstance(result, str) else result.get("response", "")).strip()[:100]
+            if not text:
+                continue
+            # 连续倒计时型钩子已警告过，若仍产出则再试一次（最后一次接受）
+            if attempt < 2 and len(recent_countdown) >= 2 and _is_countdown_hook(text):
+                continue
+            return text
+        except Exception:
+            return fallback
+    return fallback
 
 def _build_pacing_rules(chapter, volume) -> str:
 
@@ -1087,6 +1232,9 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
     no_repeat_block = _build_no_repeat_block(previous_texts)
 
+    recent_cliffhangers = _load_recent_cliffhangers(novel.id, volume.id, chapter.chapter_number)
+    forbidden_openings = [_opening_head(t, 14) for t in previous_texts if _opening_head(t, 14)]
+
     segments = []
 
     draft_saved = {'versioned': False}
@@ -1170,6 +1318,15 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
         first_prompt += '\n\n【文风参考（只模仿语感与句式，不得照抄情节/人名/设定）】\n' + style_reference
 
+    if forbidden_openings:
+        first_prompt += (
+            '\n\n【开头句式多样性硬约束（必须执行）】\n'
+            '本章开头的第一句话绝对不能与下列任何一章的开头雷同（包括近似改写）：\n'
+            + '\n'.join(f'- {h}……' for h in forbidden_openings[:10])
+            + '\n必须换一种完全不同的开场：换视角（环境/道具/他人/声音起手）、换动作、换句式，'
+            '严禁再以「主角名+没/没有+动词」这类否定句起手。'
+        )
+
     yield {'type': 'segment_start', 'index': 1}
 
     holder = {}
@@ -1178,10 +1335,61 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
         yield event
 
-    seg1 = holder['text']
+    seg1 = _strip_repeated_sentences(holder['text'], threshold=2)
 
     if not seg1:
+        raise AIServiceError("模型未产出任何正文，已保留原有内容")
 
+    # 首段是整章的主体，过去只在收尾时做跨章去重，模型照抄上一章时会被"保底"原样保存。
+    # 这里对首段也做跨章去重，重复度偏高就带禁用清单重写。
+    seg1_retries = 0
+
+    while previous_texts and seg1_retries < 2:
+
+        seg1, seg1_dup_ratio, seg1_dup_heads = _cross_chapter_dedupe(seg1, previous_texts)
+
+        opening_dup = _opening_too_similar(seg1, previous_texts)
+
+        if seg1_dup_ratio < 0.35 and len(seg1) >= MIN_SEGMENT_LEN and not opening_dup:
+            break
+
+        seg1_retries += 1
+
+        reasons = []
+        if seg1_dup_ratio >= 0.35:
+            reasons.append(f"与前面章节重复度 {seg1_dup_ratio:.0%}")
+        if opening_dup:
+            reasons.append("开头句式与前面章节雷同")
+        logger.warning(
+            f"  开篇{'、'.join(reasons)}，第 {seg1_retries} 次重写开篇")
+
+        retry_prompt = first_prompt + (
+            '\n\n【严重警告】上一版开篇已被丢弃，原因：' + '；'.join(reasons) + '。'
+            '\n以下内容/开头绝对禁止再出现：\n'
+            + '\n'.join(f'- {head}……' for head in (seg1_dup_heads + forbidden_openings)[:12])
+            + '\n必须从章纲指定的新场景、新动作、新对话写起，换一种完全不同的开场句式，'
+            '不得重演前面章节的任何事件，也不得再用雷同的开头。'
+        )
+
+        holder = {}
+
+        for event in produce(retry_prompt, holder):
+            yield event
+
+        candidate = _strip_repeated_sentences(holder['text'], threshold=2)
+
+        if not candidate:
+            break
+
+        seg1 = candidate
+
+    else:
+
+        if previous_texts:
+
+            seg1, _, _ = _cross_chapter_dedupe(seg1, previous_texts)
+
+    if not seg1:
         raise AIServiceError("模型未产出任何正文，已保留原有内容")
 
     segments.append(seg1)
@@ -1204,13 +1412,12 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
         current_len = sum(len(s) for s in segments)
 
-        # 按剩余空间控制续写长度，避免一次性冲到 4000 字以上
-
+        # 按剩余空间控制续写长度，避免一次性冲到 4000 字以上；
+        # 同时用 room_to_max 限制最后一段别把全章顶过 TARGET_MAX 太多。
         remaining = max(TARGET_MIN - current_len, MIN_SEGMENT_LEN)
-
+        room_to_max = max(0, TARGET_MAX - current_len)
         min_words = max(MIN_SEGMENT_LEN, min(remaining, 800))
-
-        max_words = max(min_words, min(remaining + 300, TARGET_MAX - current_len + 200))
+        max_words = max(min_words, min(remaining + 200, room_to_max + 120))
 
         last_ending = segments[-1][-300:] if segments[-1] else ""
 
@@ -1361,6 +1568,110 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
         logger.info(f"  新增 {len(next_seg)} 字符，总长 {sum(len(s) for s in segments)}")
 
+    # 主循环可能因为连续丢弃重复片段而提前结束，正文会明显短于目标。
+    # 这里用独立预算补写：只补新场景，仍然走去重；补不进去就停止，绝不复用重复内容。
+    topup_calls = 0
+
+    while sum(len(s) for s in segments) < TARGET_MIN and topup_calls < MAX_TOPUP_CALLS:
+
+        topup_calls += 1
+
+        current_len = sum(len(s) for s in segments)
+
+        need = max(TARGET_MIN - current_len, MIN_SEGMENT_LEN)
+
+        min_words = max(MIN_SEGMENT_LEN, min(need, 900))
+
+        max_words = min_words + 400
+
+        written_heads = []
+
+        for seg in segments:
+
+            for para in re.split(r'\n+', seg):
+
+                para = para.strip()
+
+                if len(para) >= 20:
+
+                    written_heads.append(para[:24] + '……')
+
+        logger.info(
+            f"补写第 {topup_calls} 次 (当前 {current_len} 字，目标再补 {min_words}-{max_words}) ...")
+
+        topup_prompt = get_section('content.fill_gap').format(
+
+            chapter_outline=chapter.outline or "",
+
+            previous_ending=segments[-1][-300:] if segments else "",
+
+            min_words=min_words,
+
+            max_words=max_words,
+
+            anti_ai_rules=get_section('content.anti_ai_rules'),
+
+        )
+
+        topup_prompt += '\n\n' + pacing_rules
+
+        if written_heads:
+
+            topup_prompt += (
+                '\n\n【本章已经写过的内容，绝对不能重写】\n'
+                + '\n'.join(f'- {head}' for head in written_heads[:16])
+                + '\n必须写一个全新的场景：换地点、换人物互动、换冲突，写章纲里还没展开的部分。'
+            )
+
+        if previous_texts:
+
+            topup_prompt += '\n\n' + no_repeat_block
+
+        if genre_rules:
+
+            topup_prompt += '\n\n' + genre_rules
+
+        if cast_rules:
+
+            topup_prompt += '\n\n' + cast_rules
+
+        holder = {}
+
+        for event in produce(topup_prompt, holder):
+
+            yield event
+
+        next_seg = _strip_overlap("".join(segments), holder['text'])
+
+        next_seg = _strip_repeated_sentences(next_seg, threshold=2)
+
+        next_seg = _cross_segment_dedupe(segments, next_seg)
+
+        dup_ratio = 0.0
+
+        if previous_texts:
+
+            next_seg, dup_ratio, _ = _cross_chapter_dedupe(next_seg, previous_texts, keep_ratio=0.0)
+
+        if dup_ratio >= 0.5 or len(next_seg) < MIN_SEGMENT_LEN:
+
+            logger.warning(
+                f"  补写内容不可用（长度 {len(next_seg)}，重复度 {dup_ratio:.0%}），停止补写")
+
+            break
+
+        segments.append(next_seg)
+
+        persist_draft()
+
+        logger.info(f"  补写新增 {len(next_seg)} 字，总长 {sum(len(s) for s in segments)}")
+
+    if sum(len(s) for s in segments) < TARGET_MIN:
+
+        logger.warning(
+            f"  最终正文 {sum(len(s) for s in segments)} 字，仍低于目标 {TARGET_MIN} 字"
+            f"（重复内容已丢弃，不会为凑字数保留雷同段落）")
+
     full_content = "\n\n".join(segments)
 
     if not full_content.strip():
@@ -1373,9 +1684,19 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
     full_content = _strip_repeated_sentences(full_content, threshold=2)
 
+    # 长度上限强制：首段可能写超 TARGET_MAX（曾出现单章 4282 字），超 8% 就压缩一次；
+    # 压缩失败则保留原文，绝不损坏已生成正文。
+    full_content, _condensed = _condense_if_overcap(full_content, model, use_remote=use_remote)
+    if _condensed:
+        full_content = _full_text_dedupe(full_content)
+
     if previous_texts:
 
-        full_content, _, _ = _cross_chapter_dedupe(full_content, previous_texts, keep_ratio=0.7)
+        full_content, final_dup_ratio, _ = _cross_chapter_dedupe(full_content, previous_texts, keep_ratio=0.0)
+
+        if final_dup_ratio >= 0.35:
+            logger.warning(
+                f"  整章与前面章节重复度 {final_dup_ratio:.0%}，已删除重复段落并保留剩余内容")
 
     style_warnings = _detect_ai_style(full_content)
 
@@ -1399,7 +1720,8 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
 
     yield {'type': 'phase', 'phase': 'cliffhanger'}
 
-    cliffhanger = _gen_cliffhanger(full_content, model, use_remote=use_remote)
+    cliffhanger = _gen_cliffhanger(full_content, model, use_remote=use_remote,
+                                   recent_cliffhangers=recent_cliffhangers)
 
     yield {'type': 'phase', 'phase': 'saving'}
 
@@ -1476,6 +1798,9 @@ def iter_generate_content(chapter_id: int, model: str, use_remote: bool = False,
         ('重大事件', lambda: extract_major_events(chapter.id, model, use_remote=use_remote)),
 
         ('伏笔', lambda: extract_foreshadowings(chapter.id, model, use_remote=use_remote)),
+
+        # 整卷写完（所有章节都有正文与摘要）后自动重算卷摘要；未写满时守卫函数直接跳过。
+        ('卷摘要', lambda: refresh_volume_summary_if_complete(volume.id, model, use_remote=use_remote)),
 
     ]
 

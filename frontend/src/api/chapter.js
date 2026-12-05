@@ -212,9 +212,17 @@ export const chapterApi = {
         })
     },
 
-    /** AI 味检测（纯规则，不调用模型）→ {score,grade,level,issues[],structural[]} */
+    /** AI 味检测（纯规则，不调用模型）→ {score,grade,level,issues[],structural[],metrics[]} */
     async checkAiFlavor(chapterId) {
         return request.get(`/chapters/${chapterId}/ai-flavor`)
+    },
+
+    /** AI 味深度分析（调用模型）→ {verdict,score,samples[{quote,reason,rewrite}]} */
+    async analyzeAiFlavor(chapterId, model, useRemote = false) {
+        return request.post(`/chapters/${chapterId}/ai-flavor/analyze`, {
+            model,
+            use_remote: useRemote
+        })
     },
 
     /** 一键去 AI 味：段落级定点重写并直接保存 → {content,before,after,rewritten} */

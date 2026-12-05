@@ -1,3 +1,4 @@
+import difflib
 import json
 import re
 
@@ -84,12 +85,12 @@ def check_chapter_consistency(chapter_id: int, model: str, use_remote: bool = Fa
                 model=model,
                 temperature=0,
                 max_retries=2,
-                use_remote=use_remote
+                use_remote=use_remote,
+                lenient=True
             )
         except AIServiceError as exc:
-            # 本地模型偶尔会漏字段或类型写错，导致严格 schema 校验失败；
-            # 此时改用宽松模式再要一次纯 JSON，结果由下面的清洗逻辑兜底。
-            if 'JSON' not in str(exc):
+            # 只有模型完全没给 JSON 时才再要一次；远程 API 不重试，避免额外计费。
+            if use_remote or 'JSON' not in str(exc):
                 raise
             logger.warning(f"一致性检查严格格式校验失败，改用宽松模式重试: {exc}")
             result = call_ollama(
@@ -191,20 +192,83 @@ def _clean_patch_output(text: str) -> str:
     return cleaned.strip()
 
 
+def _squash_with_map(text: str):
+    """去掉空白与引号，并记录每个字符在原文中的下标，用于宽松定位。"""
+    chars = []
+    mapping = []
+    drop = set(' \t\r\n“”"\'‘’「」『』')
+    for idx, ch in enumerate(text or ''):
+        if ch in drop:
+            continue
+        chars.append(ch)
+        mapping.append(idx)
+    return ''.join(chars), mapping
+
+
+def _locate_anchor(original_text: str, content: str) -> str:
+    """定位问题对应的原文片段：先精确匹配，再忽略空白/引号匹配，最后用首尾锚点夹出区间。"""
+    original_text = (original_text or '').strip()
+    if len(original_text) < 8 or not content:
+        return ''
+    if original_text in content:
+        return original_text
+
+    squashed_content, mapping = _squash_with_map(content)
+    target = _squash_with_map(original_text)[0]
+    if len(target) < 8:
+        return ''
+    pos = squashed_content.find(target)
+    if pos >= 0:
+        return content[mapping[pos]:mapping[pos + len(target) - 1] + 1]
+
+    if len(target) >= 24:
+        head, tail = target[:12], target[-12:]
+        start = squashed_content.find(head)
+        if start >= 0:
+            end = squashed_content.find(tail, start + len(head))
+            if end >= 0:
+                return content[mapping[start]:mapping[end + len(tail) - 1] + 1]
+    return ''
+
+
+def _splice_partial(content: str, partial: str):
+    """模型只返回局部片段时，用最长公共片段对齐，把片段拼回原文对应位置。"""
+    partial = (partial or '').strip()
+    if len(partial) < 20 or not content:
+        return None
+    if partial in content:
+        return content
+
+    matcher = difflib.SequenceMatcher(None, content, partial, autojunk=False)
+    blocks = [b for b in matcher.get_matching_blocks() if b.size >= 6]
+    if not blocks:
+        return None
+    matched = sum(b.size for b in blocks)
+    if matched < min(len(partial) * 0.3, 30):
+        return None
+
+    start = blocks[0].a
+    end = blocks[-1].a + blocks[-1].size
+    spliced = content[:start] + partial + content[end:]
+    if len(spliced) < len(content) * 0.6 or len(spliced) > len(content) * 1.8:
+        return None
+    return spliced
+
+
 def apply_consistency_fix(chapter_id: int, issue_description: str, suggested_fix: str,
                           model: str, use_remote: bool = False, original_text: str = '') -> dict:
     chapter = Chapter.query.get(chapter_id)
     if not chapter or not chapter.content:
         raise ValueError("章节不存在或尚无正文")
 
-    original_text = (original_text or '').strip()
     chapter_content = chapter.content
+    anchor = _locate_anchor(original_text, chapter_content)
 
     # 小模型经常只返回被修改的那一小段，优先走"片段替换"模式：
     # 让模型只输出修改后的片段，再精确替换原文中的对应片段。
-    if len(original_text) >= 8 and original_text in chapter_content:
+    if len(anchor) >= 8:
         patch_prompt = PATCH_PROMPT.format(
-            original_text=original_text,
+            original_text=anchor,
             issue_description=issue_description,
             suggested_fix=suggested_fix,
         )
@@ -212,17 +276,18 @@ def apply_consistency_fix(chapter_id: int, issue_description: str, suggested_fix
             patch = call_ollama(
                 prompt=patch_prompt, model=model, temperature=0, max_retries=2,
                 timeout=600, use_remote=use_remote, json_mode=False,
+                remote_max_tokens=1500,
             )
             patch_text = _clean_patch_output(patch)
-            if (patch_text and patch_text != original_text
+            if (patch_text and patch_text != anchor
                     and not patch_text.lstrip().startswith(('{', '['))
-                    and len(patch_text) <= max(len(original_text) * 4, 400)):
-                new_content = chapter_content.replace(original_text, patch_text, 1)
+                    and len(patch_text) <= max(len(anchor) * 4, 400)):
+                new_content = chapter_content.replace(anchor, patch_text, 1)
                 return {
                     "new_content": new_content,
                     "chapter_id": chapter_id,
                     "mode": "patch",
-                    "replaced_text": original_text,
+                    "replaced_text": anchor,
                 }
             logger.warning('片段修复输出不可用，回退为整章修复模式')
         except Exception as exc:
@@ -238,9 +303,13 @@ def apply_consistency_fix(chapter_id: int, issue_description: str, suggested_fix
         result = call_ollama(
             prompt=prompt, model=model, temperature=0, max_retries=2,
             timeout=600, use_remote=use_remote, json_mode=False,
+            remote_max_tokens=4000,
         )
         new_content = _clean_fix_output(result)
         if len(new_content) < len(chapter.content) * 0.7:
+            spliced = _splice_partial(chapter_content, new_content)
+            if spliced:
+                return {"new_content": spliced, "chapter_id": chapter_id, "mode": "patch"}
             # 本地模型第一次可能只返回片段；追加明确要求后补一次（远程不重试，节省额度）
             if not use_remote:
                 retry_prompt = (
@@ -252,11 +321,17 @@ def apply_consistency_fix(chapter_id: int, issue_description: str, suggested_fix
                     timeout=600, use_remote=False, json_mode=False,
                 )
                 new_content = _clean_fix_output(result)
+                if len(new_content) < len(chapter.content) * 0.7:
+                    spliced = _splice_partial(chapter_content, new_content)
+                    if spliced:
+                        return {"new_content": spliced, "chapter_id": chapter_id, "mode": "patch"}
         if len(new_content) < len(chapter.content) * 0.7:
-            raise ValueError("AI 只返回了局部片段，未覆盖完整正文，修复已拒绝，请重试")
+            raise ValueError("AI 只返回了局部片段且无法定位回原文，修复已拒绝，请重试")
         if len(new_content) > len(chapter.content) * 1.5:
             raise ValueError("AI 返回内容异常，修复已拒绝")
         return {"new_content": new_content, "chapter_id": chapter_id, "mode": "full"}
+    except ValueError:
+        raise
     except Exception as e:
         logger.error(f"一致性修复失败: {e}")
         raise ValueError(f"修复失败: {str(e)}")

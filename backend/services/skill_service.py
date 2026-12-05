@@ -51,7 +51,7 @@ FEEDBACK_LABELS = ['ooc', '节奏差', '伏笔遗忘', '套路化', '力量崩�
 
 # 代码内默认提示词的版本号：改动默认模板后 +1，
 # 启动时会把「系统默认版本」的对应片段同步为最新，用户自建版本不受影响。
-DEFAULT_SECTIONS_VERSION = 3
+DEFAULT_SECTIONS_VERSION = 4
 
 _DEFAULTS_MARKER_KEY = '__defaults_version__'
 

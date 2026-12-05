@@ -34,7 +34,7 @@
                 <div class="plan-panel">
                     <div class="plan-count">
                         <span>目标卷数</span>
-                        <el-input-number v-model="planTargetCount" :min="1" :max="30" :step="1" step-strictly
+                        <el-input-number v-model="planTargetCount" :min="1" :max="40" :step="1" step-strictly
                             controls-position="right" size="small" />
                     </div>
                     <el-button class="plan-button" type="primary" :loading="planningVolumes" @click="handlePlanVolumes">
@@ -182,7 +182,7 @@
                     </el-table>
                     <div class="pager">
                         <el-pagination background layout="total, prev, pager, next, sizes" :total="chapterTotal"
-                            :page-size="chapterPageSize" :current-page="chapterPage" :page-sizes="[20, 50, 100]"
+                            :page-size="chapterPageSize" :current-page="chapterPage" :page-sizes="[10, 20, 50, 100]"
                             @current-change="handleChapterPageChange" @size-change="handleChapterSizeChange" />
                     </div>
                 </el-card>
@@ -283,7 +283,7 @@ const currentVolumeId = ref(null)
 const chapters = ref([])
 const chapterKeyword = ref('')
 const chapterPage = ref(1)
-const chapterPageSize = ref(20)
+const chapterPageSize = ref(10)
 const chapterTotal = ref(0)
 const nextChapterNumber = ref(1)
 const loadingChapters = ref(false)
@@ -338,6 +338,11 @@ async function loadNovel() {
     try {
         const data = await novelApi.get(novelId)
         novelTitle.value = data.title || ''
+        // 按全书目标字数推导建议卷数：单章约 2700 字、每卷约 16 章，与后端 scale_service 对齐
+        if (data.target_words) {
+            const derived = Math.round(Math.round(data.target_words / 2700) / 16)
+            planTargetCount.value = Math.min(40, Math.max(3, derived))
+        }
     } catch (e) {
         // 拦截器已提示
     }
@@ -481,8 +486,8 @@ async function handleDeleteVolume(volume) {
 
 async function handlePlanVolumes() {
     const targetCount = Number(planTargetCount.value)
-    if (!Number.isInteger(targetCount) || targetCount < 1 || targetCount > 30) {
-        ElMessage.warning('目标卷数必须为 1-30 的整数')
+    if (!Number.isInteger(targetCount) || targetCount < 1 || targetCount > 40) {
+        ElMessage.warning('目标卷数必须为 1-40 的整数')
         return
     }
     const { model, useRemote } = getSelectedModel()

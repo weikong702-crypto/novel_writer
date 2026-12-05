@@ -79,7 +79,9 @@ import ChapterSearchDialog from '@/components/ChapterSearchDialog.vue'
 const route = useRoute()
 const router = useRouter()
 const novelId = route.params.novelId
-const chapterId = route.params.chapterId
+// 目录/上下章切换是同路由换参数，组件会被复用，
+// 因此 chapterId 必须跟随路由实时变化，不能用初始化时的一次性快照。
+const chapterId = computed(() => route.params.chapterId)
 
 const loading = ref(false)
 const chapter = ref({})
@@ -154,7 +156,7 @@ function changeFont(delta) {
 
 async function loadChapter() {
     try {
-        chapter.value = await chapterApi.get(chapterId)
+        chapter.value = await chapterApi.get(chapterId.value)
     } catch (e) {
         // 拦截器已提示
     }
@@ -163,7 +165,7 @@ async function loadChapter() {
 async function restoreProgress() {
     try {
         const progress = await chapterApi.getReadingProgress(novelId)
-        if (progress?.chapter_id !== Number(chapterId) || progress.paragraph_position <= 1) return
+        if (progress?.chapter_id !== Number(chapterId.value) || progress.paragraph_position <= 1) return
         await nextTick()
         const target = articleRef.value?.children[progress.paragraph_position - 1]
         if (target) target.scrollIntoView({ block: 'start' })
@@ -192,7 +194,7 @@ function saveProgress() {
         }
     }
     chapterApi
-        .saveReadingProgress(novelId, Number(chapterId), index + 1)
+        .saveReadingProgress(novelId, Number(chapterId.value), index + 1)
         .catch(() => {})
 }
 
@@ -228,7 +230,7 @@ async function openToc() {
 }
 
 function goEditor() {
-    router.push(`/novels/${novelId}/chapters/${chapterId}/edit`)
+    router.push(`/novels/${novelId}/chapters/${chapterId.value}/edit`)
 }
 
 function goDetail() {
